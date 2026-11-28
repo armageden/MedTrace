@@ -161,7 +161,33 @@ export function measureJsonBytes(value: unknown): number {
 }
 
 /**
- * Validates that a URL is a well-formed `https://` URL without embedded credentials or control characters.
+ * Returns true when a URL hostname resolves to a loopback, link-local, or private-network host.
+ * Guards SSRF-style evidence URLs (`validateHttpsUrl`): `localhost`, `127.0.0.0/8`, `::1`,
+ * `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, and `0.0.0.0`.
+ */
+function isLoopbackOrPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '::') {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4Match) {
+    return false;
+  }
+  const octetA = Number(ipv4Match[1]);
+  const octetB = Number(ipv4Match[2]);
+  if (octetA === 127) return true; // 127.0.0.0/8 loopback
+  if (octetA === 10) return true; // 10.0.0.0/8 private
+  if (octetA === 172 && octetB >= 16 && octetB <= 31) return true; // 172.16.0.0/12 private
+  if (octetA === 192 && octetB === 168) return true; // 192.168.0.0/16 private
+  if (octetA === 169 && octetB === 254) return true; // 169.254.0.0/16 link-local (incl. cloud metadata)
+  if (octetA === 0) return true; // 0.0.0.0/8 "this network" (includes 0.0.0.0)
+  return false;
+}
+
+/**
+ * Validates that a URL is a well-formed `https://` URL without embedded credentials, control
+ * characters, or loopback/link-local/private network hosts (SSRF protection).
  */
 export function validateHttpsUrl(rawUrl: string): string {
   if (typeof rawUrl !== 'string') {
@@ -190,6 +216,11 @@ export function validateHttpsUrl(rawUrl: string): string {
   }
   if (!parsed.hostname) {
     throw new Error('Invalid URL: missing hostname.');
+  }
+  if (isLoopbackOrPrivateHost(parsed.hostname)) {
+    throw new Error(
+      `Invalid URL: "${parsed.hostname}" is a loopback, link-local, or private network host, which is not permitted.`
+    );
   }
 
   return parsed.toString();

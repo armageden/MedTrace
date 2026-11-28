@@ -823,12 +823,13 @@ test.describe('Task 1B-Seeder: Atomic KVS Transactions, 60-Link Sharding, GC, vl
       assert.strictEqual(kvsMock.calls.transact.length, 1, 'Small suite must commit via 1 kvs.transact() call');
       assert.strictEqual(kvsMock.calls.batchSet.length, 0);
 
-      // vlock:1 must be written with FAIL_IF_EXISTS + 1m TTL and NOT deleted after commit
+      // vlock:1 must be written with FAIL_IF_EXISTS + TTL scaled to the (small) write size
+      // (minimum 60s) and NOT deleted after commit
       const vlockSet = kvsMock.calls.set.find((c) => c.key === 'medtrace:compliance:vlock:1');
       assert.ok(vlockSet, 'Expected vlock:1 write');
       assert.deepStrictEqual(vlockSet.opts, {
         keyPolicy: 'FAIL_IF_EXISTS',
-        ttl: { value: 1, unit: 'MINUTES' },
+        ttl: { value: 60, unit: 'SECONDS' },
       });
       assert.ok(kvsMock.store.has('medtrace:compliance:vlock:1'), 'vlock must expire via TTL, not post-commit delete');
 
@@ -1743,6 +1744,83 @@ test.describe('Task 1B-Seeder: bindIssueToHazard & recordTestResult Hardening (C
     );
   });
 
+  test.it('signOffPart11 retries CAS conflict and seals the signature against the latest suite version without duplicate audit entries', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const links = makeSyntheticLinks(1);
+    const baseSuite = ComplianceEngine.generateComplianceReport(links, 'LIVE', 'SignOff CAS Suite', {
+      initialized: true,
+    });
+
+    let identityCalls = 0;
+    let simulatedConcurrentBump = false;
+    seederMod.setUserIdentityResolver({
+      resolveSignerIdentity: async ({ actorAccountId }) => {
+        identityCalls++;
+        // Concurrent judge commits a suite mutation during the first sign-off attempt.
+        if (!simulatedConcurrentBump) {
+          simulatedConcurrentBump = true;
+          const { summary: concurrentSuite, version: concurrentVer } = await SeederService.getSuiteWithVersion();
+          await SeederService.saveComplianceSuite(
+            { ...concurrentSuite, projectName: 'SignOff CAS Suite Concurrent Update' },
+            concurrentVer
+          );
+        }
+        return {
+          accountId: actorAccountId,
+          displayName: `Verified Signer (${actorAccountId})`,
+          role: 'VP Quality Assurance',
+          authSource: 'JIRA_MYSELF',
+        };
+      },
+    });
+
+    await withForgeMocks({ kvsMock }, async () => {
+      await SeederService.saveComplianceSuite(baseSuite, 0);
+
+      const signed = await SeederService.signOffPart11({
+        hazardKey: 'HAZ-1',
+        specId: 'srs-1',
+        attestation: {
+          meaning: 'Approved for clinical release',
+          attestationConfirmed: true,
+          attestationChecked: true,
+          attestationPhrase: PART11_ATTESTATION_PHRASE,
+        },
+        actorAccountId: 'acc-judge',
+      });
+
+      assert.strictEqual(
+        identityCalls,
+        2,
+        'Expected one identity resolution per attempt: the conflicted attempt plus the successful retry'
+      );
+      const link1 = signed.traceLinks.find((l) => l.hazard.key === 'HAZ-1');
+      assert.strictEqual(link1.signature.isValid, true);
+      assert.strictEqual(link1.signature.signedBy, 'Verified Signer (acc-judge)');
+      assert.strictEqual(link1.signature.signatureAlgorithm, 'HMAC-SHA256-SEAL-V1');
+      assert.match(link1.signature.signatureSeal, /^[a-f0-9]{64}$/);
+      assert.strictEqual(
+        ComplianceEngine.verifyPart11Seal('HAZ-1', 'srs-1', link1.signature, process.env.MEDTRACE_PART11_SECRET),
+        true
+      );
+
+      const reloaded = await SeederService.getActiveComplianceSuite();
+      const persisted = reloaded.traceLinks.find((l) => l.hazard.key === 'HAZ-1');
+      assert.ok(persisted, 'Signed link must be persisted in KVS');
+      assert.strictEqual(persisted.signature.isValid, true);
+
+      // The rolled-back attempt must leave no partial state: exactly one PART11_SIGNOFF audit entry.
+      const entries = await AuditLogService.getAuditLog(20);
+      const signOffEntries = entries.filter((e) => e.action === 'PART11_SIGNOFF');
+      assert.strictEqual(
+        signOffEntries.length,
+        1,
+        `Expected exactly one PART11_SIGNOFF audit entry, saw actions ${JSON.stringify(entries.map((e) => e.action))}`
+      );
+      assert.strictEqual(signOffEntries[0].actorAccountId, 'acc-judge');
+    });
+  });
+
   test.it('batchGetStrict fails closed when kvs.batchGet returns undefined item value', async () => {
     const kvsMock = createFullMockForgeKvs();
     const { batchGetStrict } = require('../dist/seeder-storage.js');
@@ -1818,6 +1896,218 @@ test.describe('Task 1B-Seeder: bindIssueToHazard & recordTestResult Hardening (C
       assert.strictEqual(reloaded.traceLinks.length, 30);
       assert.strictEqual(reloaded.traceLinks[0].work.title, 'Updated Only Link 0');
       assert.strictEqual(reloaded.traceLinks[29].work.key, 'MED-30');
+    });
+  });
+
+  test.it('attaches HMAC-SHA256 shard-integrity envelopes on write and force-marks tampered links SAFETY_VIOLATION on load without crashing', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const links = makeSyntheticLinks(3);
+    const suite = ComplianceEngine.generateComplianceReport(links, 'LIVE', 'Integrity Suite', {
+      initialized: true,
+    });
+    const secret = process.env.MEDTRACE_PART11_SECRET;
+
+    await withForgeMocks({ kvsMock }, async () => {
+      await SeederService.saveComplianceSuite(suite, 0);
+
+      // Every persisted link shard carries a valid integrity envelope
+      const { computeTraceLinkIntegrityMac } = require('../dist/seeder-storage');
+      const linkKeyRegex = /^medtrace:compliance:link:/;
+      const storedLinks = [...kvsMock.store.entries()].filter(([k]) => linkKeyRegex.test(k));
+      assert.ok(storedLinks.length >= 3, 'Expected link shards in the mock KVS store');
+      for (const [, value] of storedLinks) {
+        assert.ok(value.integrity, 'Expected integrity envelope on every written link shard');
+        assert.strictEqual(value.integrity.alg, 'HMAC-SHA256');
+        assert.ok(/^[a-f0-9]{64}$/.test(value.integrity.mac), 'MAC must be a 64-hex-char digest');
+        assert.strictEqual(value.integrity.mac, computeTraceLinkIntegrityMac(value, secret));
+      }
+
+      // Clean load passes integrity verification unchanged
+      const cleanLoaded = await SeederService.getActiveComplianceSuite();
+      const cleanLink = cleanLoaded.traceLinks.find((l) => l.hazard.key === 'HAZ-1');
+      assert.strictEqual(cleanLink.complianceState !== 'SAFETY_VIOLATION', true);
+      assert.ok(cleanLink.integrity);
+
+      // Tamper with one stored link's MAC -> load must mark ONLY that link, fail-closed, without crashing
+      const tamperedKey = storedLinks.map(([k, v]) => [k, v]).find(([, v]) => v.hazard.key === 'HAZ-2')[0];
+      const tampered = cloneJson(kvsMock.store.get(tamperedKey));
+      tampered.integrity.mac = '0'.repeat(64);
+      kvsMock.store.set(tamperedKey, tampered);
+
+      const reloaded = await SeederService.getActiveComplianceSuite();
+      const tamperedLink = reloaded.traceLinks.find((l) => l.hazard.key === 'HAZ-2');
+      assert.strictEqual(tamperedLink.complianceState, 'SAFETY_VIOLATION');
+      assert.ok(
+        tamperedLink.violations.some((v) => v.includes('SHARD_INTEGRITY_VIOLATION')),
+        'Expected a per-link integrity violation note'
+      );
+      const untouchedLink = reloaded.traceLinks.find((l) => l.hazard.key === 'HAZ-1');
+      assert.strictEqual(untouchedLink.complianceState !== 'SAFETY_VIOLATION', true);
+      assert.strictEqual(reloaded.traceLinks.length, 3, 'Suite load must not crash or drop links');
+
+      // Legacy shard (no integrity envelope) loads unchanged
+      const legacyKey = storedLinks.map(([k]) => k).find((k) => {
+        const v = kvsMock.store.get(k);
+        return v && v.hazard && v.hazard.key === 'HAZ-3';
+      });
+      const legacy = cloneJson(kvsMock.store.get(legacyKey));
+      delete legacy.integrity;
+      kvsMock.store.set(legacyKey, legacy);
+      const legacyLoaded = await SeederService.getActiveComplianceSuite();
+      const legacyLink = legacyLoaded.traceLinks.find((l) => l.hazard.key === 'HAZ-3');
+      assert.ok(legacyLink);
+      assert.strictEqual(legacyLink.complianceState !== 'SAFETY_VIOLATION', true);
+      assert.equal(legacyLink.integrity, undefined);
+    });
+  });
+
+  test.it('scales the vlock TTL with the estimated write size for large sharded commits', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const links260 = makeSyntheticLinks(260);
+    const suite260 = ComplianceEngine.generateComplianceReport(links260, 'LIVE', 'Big TTL Suite', {
+      initialized: true,
+    });
+
+    await withForgeMocks({ kvsMock }, async () => {
+      await SeederService.saveComplianceSuite(suite260, 0);
+      const vlockCalls = kvsMock.calls.set.filter((c) => c.key.startsWith('medtrace:compliance:vlock:'));
+      assert.ok(vlockCalls.length >= 1, 'Expected vlock write');
+      const ttl = vlockCalls[0].opts.ttl;
+      assert.strictEqual(ttl.unit, 'SECONDS');
+      // 260 links -> ceil(260/25) = 11 estimated chunks -> 110s (> 60s floor proves scaling)
+      assert.ok(
+        ttl.value >= 110,
+        `Expected scaled vlock TTL >= 110s for a 260-link commit, saw ${JSON.stringify(ttl)}`
+      );
+    });
+  });
+
+  test.it('binds every mutation audit entry to the committed suite via suiteVersion + suiteContentHash details', async () => {
+    const runCommit = async (links, mutationNote) => {
+      const kvsMock = createFullMockForgeKvs();
+      return withForgeMocks({ kvsMock }, async () => {
+        const base = ComplianceEngine.generateComplianceReport(links, 'LIVE', 'Binding Suite', {
+          initialized: true,
+        });
+        await SeederService.saveComplianceSuite(base, 0);
+        const mutated = ComplianceEngine.generateComplianceReport(
+          links.map((l) => ({ ...l, test: { ...l.test, notes: mutationNote } })),
+          'LIVE',
+          'Binding Suite',
+          { initialized: true }
+        );
+        await SeederService.commitSuiteMutation({
+          summary: mutated,
+          expectedVersion: 1,
+          previousSuite: base,
+          auditEntry: {
+            actorAccountId: 'acc-binding',
+            action: 'RECORD_TEST_RESULT',
+            targetKey: 'TEST-1',
+            details: { note: mutationNote },
+            authMethod: 'FORGE_USER_SESSION',
+          },
+        });
+        const entries = await AuditLogService.getAuditLog(10);
+        const entry = entries.find((e) => e.actorAccountId === 'acc-binding');
+        assert.ok(entry, 'Expected mutation audit entry');
+        return entry.details;
+      });
+    };
+
+    const links = makeSyntheticLinks(2);
+    const detailsA = await runCommit(links, 'binding-run-A');
+    assert.strictEqual(detailsA.suiteVersion, 2);
+    assert.match(detailsA.suiteContentHash, /^[a-f0-9]{64}$/);
+    assert.strictEqual(detailsA.note, 'binding-run-A');
+
+    // Same content at the same version must reproduce the identical hash (deterministic binding)
+    const detailsA2 = await runCommit(links, 'binding-run-A');
+    assert.strictEqual(detailsA2.suiteContentHash, detailsA.suiteContentHash);
+
+    // Changed suite content at the same version must produce a different hash
+    const detailsB = await runCommit(links, 'binding-run-B');
+    assert.strictEqual(detailsB.suiteVersion, 2);
+    assert.notEqual(detailsB.suiteContentHash, detailsA.suiteContentHash);
+  });
+
+  test.it('restoreLiveBackup refuses non-admin, truncated backups, and DEMO targets; restores full backups as a new version with an audit entry', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    await withForgeMocks({ kvsMock }, async () => {
+      // 1. Refuses without authorizedSiteAdmin before touching any state
+      await assert.rejects(
+        () => SeederService.restoreLiveBackup('acc-admin'),
+        /requires Jira site administrator \(ADMINISTER\) authorization/
+      );
+
+      // 2. Refuses when no backup snapshot exists
+      await assert.rejects(
+        () => SeederService.restoreLiveBackup('acc-admin', { authorizedSiteAdmin: true }),
+        /No LIVE compliance suite backup snapshot found/
+      );
+
+      // 3. Seed an initialized LIVE suite (2 links) and overwrite it with DEMO under site-admin consent
+      const originalLinks = makeSyntheticLinks(2);
+      const liveSuite = ComplianceEngine.generateComplianceReport(originalLinks, 'LIVE', 'Restore Suite', {
+        initialized: true,
+      });
+      await SeederService.saveComplianceSuite(liveSuite, 0);
+      await SeederService.seedEnterpriseDemoSuite('acc-admin', 'SYSTEM_INIT', {
+        confirmOverwriteLive: true,
+        authorizedSiteAdmin: true,
+      });
+
+      // Current suite is DEMO now -> restore must refuse DEMO targets
+      await assert.rejects(
+        () => SeederService.restoreLiveBackup('acc-admin', { authorizedSiteAdmin: true }),
+        /DEMO/
+      );
+
+      // 4. Truncated backups must be refused with the clear non-recoverable error
+      const storedBackup = cloneJson(await SeederService.getLastLiveBackup());
+      assert.ok(storedBackup, 'Expected persisted backup snapshot after authorized overwrite');
+      storedBackup.truncated = true;
+      storedBackup.summary = { ...storedBackup.summary, traceLinks: [] };
+      await kvsMock.store.set('medtrace:compliance:live_backup_latest', storedBackup);
+      // Move off DEMO so the DEMO guard does not mask the truncated check ordering
+      const { version: demoVersion } = await SeederService.getSuiteWithVersion();
+      await SeederService.saveComplianceSuite(
+        ComplianceEngine.generateComplianceReport([originalLinks[0]], 'LIVE', 'Restore Suite', {
+          initialized: true,
+        }),
+        demoVersion
+      );
+      await assert.rejects(
+        () => SeederService.restoreLiveBackup('acc-admin', { authorizedSiteAdmin: true }),
+        /backup truncated; trace links not recoverable/
+      );
+
+      // 5. Happy path: restore the full backup snapshot as a new version
+      const fullBackup = cloneJson(await SeederService.getLastLiveBackup());
+      fullBackup.truncated = false;
+      fullBackup.summary.traceLinks = originalLinks.map((l) => ({ ...l }));
+      await kvsMock.store.set('medtrace:compliance:live_backup_latest', fullBackup);
+      const { version: preRestoreVersion } = await SeederService.getSuiteWithVersion();
+
+      const restored = await SeederService.restoreLiveBackup('acc-admin', { authorizedSiteAdmin: true });
+      assert.strictEqual(restored.datasetMode, 'LIVE');
+      assert.strictEqual(restored.projectName, 'Restore Suite');
+      assert.strictEqual(restored.traceLinks.length, 2);
+      const restoredKeys = restored.traceLinks.map((l) => `${l.hazard.key}:${l.spec.id}`).sort();
+      const backupKeys = originalLinks.map((l) => `${l.hazard.key}:${l.spec.id}`).sort();
+      assert.deepStrictEqual(restoredKeys, backupKeys);
+      const { version: postRestoreVersion } = await SeederService.getSuiteWithVersion();
+      assert.strictEqual(postRestoreVersion, preRestoreVersion + 1, 'Restore must advance the suite version');
+
+      const entries = await AuditLogService.getAuditLog(20);
+      const restoreEntries = entries.filter(
+        (e) => e.action === 'SYNC_LIVE' && e.details && e.details.restoreFromBackup === true
+      );
+      assert.strictEqual(restoreEntries.length, 1, 'Expected exactly one restore audit entry');
+      assert.strictEqual(restoreEntries[0].actorAccountId, 'acc-admin');
+      assert.strictEqual(restoreEntries[0].details.restoredTraceLinkCount, 2);
+      assert.strictEqual(restoreEntries[0].details.suiteVersion, postRestoreVersion);
+      assert.match(restoreEntries[0].details.suiteContentHash, /^[a-f0-9]{64}$/);
     });
   });
 });

@@ -159,6 +159,16 @@ export function isMatchedInSuite(issueKey: string, suite: ComplianceSummary): bo
 }
 
 /**
+ * The single generic no-verdict block reason shared by every unmatched-issue outcome (Jira 404,
+ * exists-but-unsynced, untracked). Byte-identical wording across all three outcomes denies
+ * shared-secret callers a site-wide issue-existence oracle: a distinct "not found (HTTP 404)"
+ * message would let a secret holder probe arbitrary Jira keys and confirm whether they exist.
+ */
+export function unsyncedIssueBlockReason(issueKey: string): string {
+  return `Safety-classified issue ${issueKey.trim().toUpperCase()} is not synced in the active compliance suite.`;
+}
+
+/**
  * Probes whether an untracked Jira issue carries a safety label (`class-a/b/c`, `iec-62304`, `iso-14971`,
  * `critical-safety`, `medtrace-hazard`) or hazard issue type (`Hazard`, `Risk`, `Safety Hazard`).
  * Uses inline `payload.issue.fields` when supplied or queries Jira REST (`labels,issuetype`) in Forge runtime.
@@ -185,7 +195,7 @@ export async function probeUnsyncedSafetyIssue(
     return tagged
       ? {
           isSafetyTaggedIssue: true,
-          unsyncedSafetyReason: `Safety-classified issue ${cleanKey} is not synced in the active compliance suite.`,
+          unsyncedSafetyReason: unsyncedIssueBlockReason(cleanKey),
         }
       : { isSafetyTaggedIssue: false };
   }
@@ -199,12 +209,16 @@ export async function probeUnsyncedSafetyIssue(
       .asApp()
       .requestJira(route`/rest/api/3/issue/${cleanKey}?fields=labels,issuetype`);
     if (resp.status === 404) {
-      return options?.failClosedOnMissingIssue
-        ? {
-            isSafetyTaggedIssue: true,
-            unsyncedSafetyReason: `Target Jira issue ${cleanKey} was not found (HTTP 404); failing closed at release gate.`,
-          }
-        : { isSafetyTaggedIssue: false };
+      if (options?.failClosedOnMissingIssue) {
+        // Issue-existence oracle neutralization: a missing issue must stay fail-closed yet be
+        // indistinguishable from an existing not-synced one, so the generic unsynced reason
+        // replaces the former 404-specific "was not found" message.
+        return {
+          isSafetyTaggedIssue: true,
+          unsyncedSafetyReason: unsyncedIssueBlockReason(cleanKey),
+        };
+      }
+      return { isSafetyTaggedIssue: false };
     }
     if (resp.status !== 200) {
       return {
@@ -229,7 +243,7 @@ export async function probeUnsyncedSafetyIssue(
     return tagged
       ? {
           isSafetyTaggedIssue: true,
-          unsyncedSafetyReason: `Safety-classified issue ${cleanKey} is not synced in the active compliance suite.`,
+          unsyncedSafetyReason: unsyncedIssueBlockReason(cleanKey),
         }
       : { isSafetyTaggedIssue: false };
   } catch {
@@ -245,6 +259,8 @@ export async function probeUnsyncedSafetyIssue(
  * Enforces regulatory gating on human-initiated Jira issue transitions via
  * `ComplianceEngine.evaluateIssueReleaseGate` (shared with the CI/CD `verify-release-gate` webtrigger):
  * - Fails closed when the suite is uninitialized (`suite.initialized === false` or 0 trace links).
+ * - Refuses to evaluate the gate against `DEMO` suites with a fail-closed block directing admins to
+ *   switch the compliance suite to LIVE (mirrors the Rovo DEMO write guard).
  * - Evaluates the Global Release Gate (`issueKey = undefined`) when `issueKey` is omitted or empty/whitespace.
  * - Blocks tracked non-`VERIFIED` issues on release or unknown transitions, blocks unsynced issues carrying
  *   safety labels or hazard issue types, and approves verified or everyday non-safety untracked issues on initialized suites.
@@ -278,6 +294,21 @@ export async function workflowValidatorHandler(
     let suite = await SeederService.getActiveComplianceSuite(
       issueKey ? { issueKeyFilter: issueKey } : undefined
     );
+
+    // Fail closed on DEMO suites (mirrors the Rovo DEMO write guard in src/mcp-server.ts): gate
+    // verdicts must never be exercised against synthetic demo evidence, so every transition that
+    // reaches gate evaluation is blocked until an admin switches the suite to LIVE. Tradeoff:
+    // demo-mode projects cannot pass the human release gate, even for compliant-looking data.
+    if (suite?.datasetMode === 'DEMO') {
+      console.warn(
+        `[MedTrace WorkflowValidator] Transition BLOCKED (${issueKey || 'global'}): release gate refuses DEMO data.`
+      );
+      return {
+        result: false,
+        errorMessage:
+          'MedTrace Safety Gate: release-gate evaluation is disabled against DEMO data; switch the compliance suite to LIVE before gating transitions.',
+      };
+    }
 
     const isInitialized =
       Boolean(suite) &&

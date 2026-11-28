@@ -14,6 +14,35 @@ export class BridgeUnavailableError extends Error {
   }
 }
 
+/** Thrown when a Forge resolver call exceeds the client-side timeout instead of hanging forever. */
+export class ResolverTimeoutError extends Error {
+  constructor(message = 'MedTrace request timed out — please retry') {
+    super(message);
+    this.name = 'ResolverTimeoutError';
+    Object.setPrototypeOf(this, ResolverTimeoutError.prototype);
+  }
+}
+
+const RESOLVER_TIMEOUT_MS = 45_000;
+
+/**
+ * Rejects with `ResolverTimeoutError` when `promise` does not settle within `timeoutMs`.
+ * The losing timeout promise has a no-op catch attached so it never surfaces as an
+ * unhandled rejection when the resolver wins the race.
+ */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ResolverTimeoutError()), timeoutMs);
+  });
+  timeoutPromise.catch(() => {});
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
+}
+
 let bridgeModulePromise: Promise<typeof import('@forge/bridge')> | null = null;
 
 /**
@@ -116,9 +145,9 @@ export async function invokeResolver<K extends keyof MedTraceResolverMap>(
 ): Promise<MedTraceResolverMap[K]['response']> {
   const bridge = await loadForgeBridge();
   const payload = args[0];
-  const response: unknown = await bridge.invoke(
-    functionKey,
-    payload as ForgeInvokePayload
+  const response: unknown = await withTimeout(
+    bridge.invoke(functionKey, payload as ForgeInvokePayload),
+    RESOLVER_TIMEOUT_MS
   );
   return unwrapInvokeResponse<MedTraceResolverMap[K]['response']>(response);
 }

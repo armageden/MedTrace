@@ -5,8 +5,10 @@ import { isForgeRuntime } from './runtime';
 import {
   AuditActionType,
   AuditAuthMethod,
+  AuditChainIntegrityStatus,
   AuditChainVerificationResult,
   AuditLogEntry,
+  AuditLogPageResult,
   VerifyAuditChainOptions,
 } from './types';
 
@@ -16,6 +18,22 @@ export const MAX_AUDIT_ENTRY_BYTES = 220 * 1024;
 export const AUDIT_BATCH_CHUNK_SIZE = 25;
 export const AUDIT_TAIL_PROBE_BATCH_SIZE = 10;
 export const AUDIT_TAIL_MAX_RECOVERY_HOPS = 500;
+
+/**
+ * Known audit action catalog (mirrors `AuditActionType` in src/types.ts). `append()` rejects
+ * unknown action strings with a clear error so forged or typo'd actions cannot enter the ledger.
+ */
+const KNOWN_AUDIT_ACTIONS: ReadonlySet<string> = new Set([
+  'SEED_DEMO',
+  'SYNC_LIVE',
+  'BIND_ISSUE',
+  'RECORD_TEST_RESULT',
+  'PART11_SIGNOFF',
+  'DEMO_SIMULATION',
+  'CONFLUENCE_PAGE_DRIFT',
+  'CREATE_REVERIFICATION_TASK',
+  'CREATE_LIVE_PROOF_SCENARIO',
+]);
 
 const AUDIT_HEAD_KEY = 'medtrace:audit:head';
 const AUDIT_ENTRY_PREFIX = 'medtrace:audit:entry:';
@@ -90,6 +108,18 @@ async function resolveChainTailFromHead(
       const nextEntry = foundMap.get(seq);
       if (!nextEntry) {
         break;
+      }
+      // Fail-closed tail verification: recompute each probed entry's hash and check prevHash
+      // linkage so append() refuses to extend a forged/corrupt tail instead of chaining onto it.
+      const recomputed = computeAuditEntryHash(nextEntry);
+      if (recomputed !== nextEntry.entryHash || nextEntry.prevHash !== current.headHash) {
+        const detail =
+          recomputed !== nextEntry.entryHash
+            ? `entryHash mismatch (stored ${String(nextEntry.entryHash || '').slice(0, 12)}, recomputed ${recomputed.slice(0, 12)})`
+            : `prevHash ${String(nextEntry.prevHash || '').slice(0, 12)} does not link to resolved head hash ${current.headHash.slice(0, 12)}`;
+        throw new Error(
+          `AuditLogService: Audit chain corruption detected at seq ${seq} while resolving the chain tail: ${detail}. Refusing to extend the audit chain.`
+        );
       }
       current = {
         lastSeq: seq,
@@ -224,6 +254,28 @@ export const kvsAuditStorageAdapter: BatchAuditStorageAdapter = {
   },
 };
 
+/**
+ * Attaches optional page metadata (`scanCapped`, `chainIntegrity`) onto the entries array as
+ * NON-enumerable own properties so the returned value stays structurally an `AuditLogEntry[]`
+ * (deep-equality and JSON serialization of the entries are unchanged) while the `getAuditLog`
+ * resolver can still read the metadata off the page object per the `AuditLogPageResult` shape.
+ */
+function attachPageMetadata(
+  entries: AuditLogEntry[],
+  meta: { scanCapped: boolean; chainIntegrity: AuditChainIntegrityStatus | null }
+): AuditLogPageResult {
+  const page = entries as AuditLogPageResult;
+  if (meta.scanCapped) {
+    Object.defineProperty(page, 'scanCapped', { value: true, enumerable: false, configurable: true });
+  }
+  Object.defineProperty(page, 'chainIntegrity', {
+    value: meta.chainIntegrity,
+    enumerable: false,
+    configurable: true,
+  });
+  return page;
+}
+
 export function createInMemoryAuditStorageAdapter(): BatchAuditStorageAdapter {
   let head: AuditHead = { lastSeq: 0, headHash: AUDIT_GENESIS_HASH };
   const entries = new Map<number, AuditLogEntry>();
@@ -295,11 +347,20 @@ export class AuditLogService {
     authMethod: AuditAuthMethod | string;
     timestamp?: string;
   }): Promise<AuditLogEntry> {
+    if (typeof params.action !== 'string' || !KNOWN_AUDIT_ACTIONS.has(params.action)) {
+      throw new Error(
+        `AuditLogService: Unknown audit action "${String(params.action)}". Allowed actions: ${Array.from(KNOWN_AUDIT_ACTIONS).join(', ')}.`
+      );
+    }
     const adapter = getActiveAdapter();
     const maxAttempts = 12;
+    const headBeforeRetries = await adapter.getHead();
+    let lastTail: AuditHead | null = null;
+    let exhaustedOnCollision = false;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const tail = await this.resolveChainTail(adapter);
+      lastTail = tail;
       const seq = tail.lastSeq + 1;
       const prevHash = tail.headHash || AUDIT_GENESIS_HASH;
       const baseEntry: Omit<AuditLogEntry, 'entryHash'> = {
@@ -328,6 +389,28 @@ export class AuditLogService {
         return fullEntry;
       }
       // Collision on seq: another concurrent writer claimed seq; loop and advance to new tail.
+      exhaustedOnCollision = true;
+    }
+
+    // Head-lag deadlock recovery: when retries exhausted against an occupied seq and the tail probe
+    // is pinned at the AUDIT_TAIL_MAX_RECOVERY_HOPS cap (entries exist beyond the hop budget, so the
+    // probe keeps proposing an already-occupied seq), attempt ONE setHead(resolveChainTail(...)) so
+    // the stored head catches up with the real tail before failing; the next append resumes from the
+    // advanced head instead of deadlocking forever.
+    if (
+      exhaustedOnCollision &&
+      lastTail &&
+      typeof headBeforeRetries?.lastSeq === 'number' &&
+      lastTail.lastSeq - headBeforeRetries.lastSeq >= AUDIT_TAIL_MAX_RECOVERY_HOPS
+    ) {
+      try {
+        const recoveredTail = await this.resolveChainTail(adapter);
+        if (recoveredTail.lastSeq > headBeforeRetries.lastSeq) {
+          await adapter.setHead(recoveredTail);
+        }
+      } catch {
+        // Recovery is best-effort; surface the original retry exhaustion below.
+      }
     }
 
     throw new Error('AuditLogService: Failed to append immutable audit entry after concurrency retries.');
@@ -339,28 +422,69 @@ export class AuditLogService {
   }
 
   /**
-   * Returns up to `limit` entries strictly older than `beforeSeq` (or most recent when omitted),
-   * sorted in ascending chronological `seq` order.
+   * Verifies the hash chain across a bounded getAuditLog window `[startSeq..endSeq]`: recomputes each
+   * `entryHash`, checks `prevHash` linkage (anchored to genesis when the window starts at seq 1 and to
+   * the resolved tail head when the window ends at the ledger tail), and reports missing/gapped
+   * sequences via `brokenAtSeq` instead of silently skipping them. Bounded to the requested window.
    */
-  public static async getAuditLog(limit: number = 50, beforeSeq?: number): Promise<AuditLogEntry[]> {
+  private static verifyWindowChain(
+    entryMap: Map<number, AuditLogEntry>,
+    startSeq: number,
+    endSeq: number,
+    tail: AuditHead
+  ): AuditChainIntegrityStatus {
+    let expectedPrevHash: string | undefined = startSeq === 1 ? AUDIT_GENESIS_HASH : undefined;
+    for (let seq = startSeq; seq <= endSeq; seq++) {
+      const entry = entryMap.get(seq);
+      if (!entry || entry.seq !== seq) {
+        return { valid: false, verifiedThroughSeq: seq - 1, brokenAtSeq: seq };
+      }
+      if (expectedPrevHash !== undefined && entry.prevHash !== expectedPrevHash) {
+        return { valid: false, verifiedThroughSeq: seq - 1, brokenAtSeq: seq };
+      }
+      if (computeAuditEntryHash(entry) !== entry.entryHash) {
+        return { valid: false, verifiedThroughSeq: seq - 1, brokenAtSeq: seq };
+      }
+      expectedPrevHash = entry.entryHash;
+    }
+    if (endSeq === tail.lastSeq && tail.headHash && expectedPrevHash !== tail.headHash) {
+      return { valid: false, verifiedThroughSeq: endSeq - 1, brokenAtSeq: endSeq };
+    }
+    return { valid: true, verifiedThroughSeq: endSeq, brokenAtSeq: null };
+  }
+
+  /**
+   * Returns up to `limit` entries strictly older than `beforeSeq` (or most recent when omitted),
+   * sorted in ascending chronological `seq` order. The returned array carries optional page
+   * metadata per the `AuditLogPageResult` shape: `scanCapped` (set when the caller requested more
+   * than the `MAX_AUDIT_LOG_PAGE_LIMIT` page cap) and `chainIntegrity` (hash-chain verification of
+   * the returned window, `null` when no window could be verified).
+   */
+  public static async getAuditLog(limit: number = 50, beforeSeq?: number): Promise<AuditLogPageResult> {
     const adapter = getActiveAdapter();
-    const safeLimit = Math.max(
-      1,
-      Math.min(MAX_AUDIT_LOG_PAGE_LIMIT, Math.floor(typeof limit === 'number' && Number.isFinite(limit) && limit !== 0 ? limit : 50))
+    const rawLimit = Math.floor(
+      typeof limit === 'number' && Number.isFinite(limit) && limit !== 0 ? limit : 50
     );
+    const safeLimit = Math.max(1, Math.min(MAX_AUDIT_LOG_PAGE_LIMIT, rawLimit));
+    const scanCapped = rawLimit > MAX_AUDIT_LOG_PAGE_LIMIT;
+
+    const emptyPage = (): AuditLogPageResult => {
+      // No window could be verified: report null chainIntegrity rather than implying validity.
+      return attachPageMetadata([], { scanCapped, chainIntegrity: null });
+    };
 
     if (beforeSeq !== undefined) {
       if (typeof beforeSeq !== 'number' || !Number.isFinite(beforeSeq) || Math.floor(beforeSeq) <= 1) {
-        return [];
+        return emptyPage();
       }
     }
 
     const tail = await this.resolveChainTail(adapter);
-    if (tail.lastSeq === 0) return [];
+    if (tail.lastSeq === 0) return emptyPage();
 
     const endSeq =
       beforeSeq !== undefined ? Math.min(tail.lastSeq, Math.floor(beforeSeq) - 1) : tail.lastSeq;
-    if (endSeq < 1) return [];
+    if (endSeq < 1) return emptyPage();
 
     const startSeq = Math.max(1, endSeq - safeLimit + 1);
     const seqs: number[] = [];
@@ -374,7 +498,8 @@ export class AuditLogService {
       const entry = entryMap.get(seq);
       if (entry) entries.push(entry);
     }
-    return entries;
+    const chainIntegrity = this.verifyWindowChain(entryMap, startSeq, endSeq, tail);
+    return attachPageMetadata(entries, { scanCapped, chainIntegrity });
   }
 
   /**
@@ -497,7 +622,8 @@ export class AuditLogService {
             verifiedToSeq: endSeq,
             windowEntryCount: endSeq - startSeq + 1,
             truncated,
-            ...(truncated ? { nextFromSeq: endSeq + 1 } : {}),
+            // Explicit cap flag so callers never have to infer it from `truncated`/window bounds.
+            ...(truncated ? { nextFromSeq: endSeq + 1, scanCapped: true } : {}),
           }
         : {};
 

@@ -19,7 +19,7 @@ import { TeamworkGraphService } from './teamwork-graph';
 import { rovoActionHandler } from './mcp-server';
 import { workflowValidatorHandler } from './workflow-validator';
 import { isForgeRuntime } from './runtime';
-import { validateHttpsUrl } from './crypto-utils';
+import { JIRA_PROJECT_KEY_RE, validateHttpsUrl } from './crypto-utils';
 import {
   AuthorizationTarget,
   AuthorizedCaller,
@@ -48,6 +48,7 @@ import {
   verifyHmacSignature,
 } from './webtrigger';
 import {
+  AuditChainIntegrityStatus,
   AuditLogEntry,
   ComplianceSummary,
   MedTraceResolverMap,
@@ -86,6 +87,59 @@ const ALLOWED_TEST_STATUSES: ReadonlySet<VerificationTest['status']> = new Set([
   'IN_PROGRESS',
 ]);
 
+/**
+ * Validates an optional chain-integrity snapshot returned by the audit service before it is passed
+ * through to the frontend; returns `null` passthrough, a well-formed snapshot, or `undefined` when absent/malformed.
+ */
+function coerceChainIntegrity(value: unknown): AuditChainIntegrityStatus | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const candidate = value as { valid?: unknown; verifiedThroughSeq?: unknown; brokenAtSeq?: unknown };
+  if (typeof candidate.valid !== 'boolean' || !Number.isFinite(Number(candidate.verifiedThroughSeq))) {
+    return undefined;
+  }
+  const verifiedThroughSeq = Math.floor(Number(candidate.verifiedThroughSeq));
+  const brokenAtSeqRaw = candidate.brokenAtSeq;
+  let brokenAtSeq: number | null | undefined;
+  if (brokenAtSeqRaw === null) {
+    brokenAtSeq = null;
+  } else if (Number.isFinite(Number(brokenAtSeqRaw))) {
+    brokenAtSeq = Math.floor(Number(brokenAtSeqRaw));
+  }
+  return {
+    valid: candidate.valid,
+    verifiedThroughSeq,
+    ...(brokenAtSeq !== undefined ? { brokenAtSeq } : {}),
+  };
+}
+
+/**
+ * AND-merges two chain-integrity window snapshots fetched during a newest→oldest `getAuditLog`
+ * page scan. The first INVALID status in scan order (i.e. the newest break) wins and is never
+ * overwritten by a later valid window; `verifiedThroughSeq` is the minimum across windows so a
+ * partially-scanned ledger never claims verification past the weakest fetched window.
+ * Exported for regression tests of the multi-window merge semantics.
+ */
+export function mergeChainIntegrityWindows(
+  scannedFirst: AuditChainIntegrityStatus,
+  scannedNext: AuditChainIntegrityStatus
+): AuditChainIntegrityStatus {
+  const firstInvalid = !scannedFirst.valid ? scannedFirst : !scannedNext.valid ? scannedNext : null;
+  const verifiedThroughSeq = Math.min(scannedFirst.verifiedThroughSeq, scannedNext.verifiedThroughSeq);
+  if (!firstInvalid) {
+    return { valid: true, verifiedThroughSeq, brokenAtSeq: null };
+  }
+  return {
+    valid: false,
+    verifiedThroughSeq,
+    ...(firstInvalid.brokenAtSeq !== undefined ? { brokenAtSeq: firstInvalid.brokenAtSeq } : {}),
+  };
+}
+
 const resolver = new Resolver();
 
 function defineTypedResolver<K extends keyof MedTraceResolverMap & string>(
@@ -121,6 +175,8 @@ defineTypedResolver('getComplianceSuite', async (req) => {
         actorAccountId: caller.accountId,
         projectKey: caller.projectKey,
         userPageAccessCache,
+        // User-context 404 must not revoke Part 11 signatures; let the app-level fetch confirm deletion.
+        allowAppFallback: true,
       });
   return filterLiveSuiteForCaller(caller, suite, {
     precheckedConfluencePages: userPageAccessCache,
@@ -151,6 +207,24 @@ defineTypedResolver('seedDemoSuite', async (req) => {
     ...seeded,
     summary: await filterLiveSuiteForCaller(caller, seeded.summary),
   };
+});
+
+// Site-admin-only recovery resolver. Registered outside `defineTypedResolver` because
+// `MedTraceResolverMap` (src/types.ts) is extended by its own owner; the contract is
+// (payload: { confirm?: boolean } | undefined) => ComplianceSummary.
+resolver.define('restoreLiveBackup', async (req) => {
+  const caller = await assertAuthorizedOperator(req);
+  if (req.payload?.confirm !== true) {
+    throw new Error(
+      'Refusing to restore the LIVE compliance suite backup without explicit confirm: true.'
+    );
+  }
+  await assertJiraSiteAdminPermissions(caller.accountId);
+  const restored = await SeederService.restoreLiveBackup(caller.accountId, {
+    authorizedSiteAdmin: true,
+    authMethod: 'FORGE_USER_SESSION',
+  });
+  return filterLiveSuiteForCaller(caller, restored);
 });
 
 function hasBalancedJqlParens(jql: string): boolean {
@@ -646,6 +720,8 @@ defineTypedResolver('analyzeBlastRadius', async (req) => {
     actorAccountId: caller.accountId,
     projectKey: caller.projectKey,
     userPageAccessCache,
+    // User-context 404 must not revoke Part 11 signatures; let the app-level fetch confirm deletion.
+    allowAppFallback: true,
   });
   if (
     rawSuite.datasetMode !== 'LIVE' ||
@@ -682,19 +758,63 @@ defineTypedResolver('getAuditLog', async (req) => {
       ? Math.floor(req.payload.beforeSeq)
       : undefined;
 
+  const rawScopeProjectKey =
+    typeof req.payload?.projectKey === 'string' && req.payload.projectKey.trim().length > 0
+      ? req.payload.projectKey.trim().toUpperCase()
+      : undefined;
+  if (rawScopeProjectKey && !JIRA_PROJECT_KEY_RE.test(rawScopeProjectKey)) {
+    throw new Error('Bad Request: Invalid Jira projectKey format.');
+  }
+
   let rawSuite: ComplianceSummary | undefined;
   const collectedNewestFirst: AuditLogEntry[] = [];
+  // Optional page metadata surfaced by the audit service when present (fields are optional).
+  let scanCapped = false;
+  let chainIntegrity: AuditChainIntegrityStatus | null | undefined;
   // shortcut: scans up to 25 pages (5,000 entries) / 8s to preserve the AuditLogEntry[] contract; switch to a cursor envelope if ledgers outgrow this.
   const MAX_SCAN_PAGES = 25;
   const scanDeadline = Date.now() + 8_000;
 
-  for (let page = 0; page < MAX_SCAN_PAGES; page++) {
-    if (page > 0 && Date.now() >= scanDeadline) break;
-    const batch = await AuditLogService.getAuditLog(MAX_AUDIT_LOG_PAGE_LIMIT, cursorBeforeSeq);
+  // Resolver-budget exhaustion (either cap below) stops the scan before the oldest entry and
+  // surfaces scanCapped: true, distinct from the service-side cap forwarded from page metadata.
+  let page = 0;
+  for (; page < MAX_SCAN_PAGES; page++) {
+    if (page > 0 && Date.now() >= scanDeadline) {
+      scanCapped = true; // resolver 8s time budget exhausted mid-scan
+      break;
+    }
+    const rawPage: unknown = await AuditLogService.getAuditLog(MAX_AUDIT_LOG_PAGE_LIMIT, cursorBeforeSeq);
+    // The audit service currently returns AuditLogEntry[]; tolerate an optional { entries, ... } envelope
+    // and optional scanCapped/chainIntegrity metadata attached to either shape.
+    const batch: AuditLogEntry[] = Array.isArray(rawPage)
+      ? rawPage
+      : Array.isArray((rawPage as { entries?: AuditLogEntry[] } | null)?.entries)
+        ? ((rawPage as { entries: AuditLogEntry[] }).entries)
+        : [];
+    const pageMeta = (rawPage && typeof rawPage === 'object' ? rawPage : null) as {
+      scanCapped?: unknown;
+      chainIntegrity?: unknown;
+    } | null;
+    if (pageMeta?.scanCapped === true) {
+      scanCapped = true;
+    }
+    const coercedChainIntegrity = coerceChainIntegrity(pageMeta?.chainIntegrity);
+    if (coercedChainIntegrity !== undefined) {
+      // AND-merge across all fetched windows: a newer broken window must never be masked by an
+      // older valid window (the loop scans newest→oldest), a later valid window must never
+      // overwrite an earlier invalid one, and a null/empty final page must not erase a held status.
+      if (chainIntegrity === undefined || chainIntegrity === null) {
+        chainIntegrity = coercedChainIntegrity;
+      } else if (coercedChainIntegrity !== null) {
+        chainIntegrity = mergeChainIntegrityWindows(chainIntegrity, coercedChainIntegrity);
+      }
+    }
     if (batch.length === 0) break;
 
     rawSuite ??= await SeederService.getActiveComplianceSuite();
-    const filteredBatch = await filterAuditEntriesForCaller(caller, batch, rawSuite);
+    const filteredBatch = await filterAuditEntriesForCaller(caller, batch, rawSuite, {
+      projectKey: rawScopeProjectKey,
+    });
     for (let i = filteredBatch.length - 1; i >= 0; i--) {
       collectedNewestFirst.push(filteredBatch[i]);
       if (collectedNewestFirst.length >= limit) break;
@@ -706,8 +826,20 @@ defineTypedResolver('getAuditLog', async (req) => {
     }
     cursorBeforeSeq = oldestSeq;
   }
+  if (page >= MAX_SCAN_PAGES) {
+    // Every page was full with older entries remaining and the limit was not reached, so the
+    // loop ended on the resolver's own entry budget (MAX_SCAN_PAGES pages) mid-ledger.
+    scanCapped = true;
+  }
 
-  return collectedNewestFirst.reverse();
+  const response = collectedNewestFirst.reverse() as MedTraceResolverMap['getAuditLog']['response'];
+  if (scanCapped) {
+    response.scanCapped = true;
+  }
+  if (chainIntegrity !== undefined) {
+    response.chainIntegrity = chainIntegrity;
+  }
+  return response;
 });
 
 defineTypedResolver('verifyAuditChain', async (req) => {

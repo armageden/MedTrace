@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const forgeApi = require('@forge/api');
 const forgeKvs = require('@forge/kvs');
 const { ComplianceEngine } = require('../dist/compliance-engine');
-const { workflowValidatorHandler } = require('../dist/workflow-validator');
+const { workflowValidatorHandler, isMatchedInSuite } = require('../dist/workflow-validator');
 const { McpToolService, rovoActionHandler } = require('../dist/mcp-server');
 const indexModule = require('../dist/index');
 const { SeederService } = require('../dist/seeder');
@@ -442,6 +442,34 @@ test.describe('Workflow Validator Handler - Typed Release Gate & Fail-Closed Beh
     );
   });
 
+  test.it('refuses to evaluate the release gate against DEMO suites (fail-closed block, gate never invoked)', async () => {
+    const { blockedLink, verifiedLink } = buildSampleLinks();
+    const demoSuite = ComplianceEngine.generateComplianceReport([blockedLink, verifiedLink], 'DEMO', 'Demo Pump');
+    SeederService.getActiveComplianceSuite = async () => demoSuite;
+
+    // Tripwire: the gate evaluator must never run against DEMO data.
+    let gateInvocations = 0;
+    ComplianceEngine.evaluateIssueReleaseGate = () => {
+      gateInvocations += 1;
+      throw new Error('TRIPWIRE: evaluateIssueReleaseGate must not run against DEMO data');
+    };
+    try {
+      for (const payload of [
+        { issue: { key: 'MED-42' }, transition: { name: 'Done' } },
+        { issue: { key: 'DOCS-99' } },
+        { transition: { name: 'Done' } },
+      ]) {
+        const res = await workflowValidatorHandler(payload);
+        assert.strictEqual(res.result, false);
+        assert.match(res.errorMessage || '', /DEMO data/);
+        assert.match(res.errorMessage || '', /switch the compliance suite to LIVE/);
+      }
+      assert.strictEqual(gateInvocations, 0, 'evaluateIssueReleaseGate must not be invoked on DEMO suites');
+    } finally {
+      ComplianceEngine.evaluateIssueReleaseGate = originalEvaluateGate;
+    }
+  });
+
   test.it('blocks untracked and empty issue keys on uninitialized LIVE suite (fail-closed)', async () => {
     const uninitSuite = await SeederService.getUninitializedLiveSuite();
     SeederService.getActiveComplianceSuite = async () => uninitSuite;
@@ -699,9 +727,26 @@ test.describe('Workflow Validator Handler - Typed Release Gate & Fail-Closed Beh
             body,
           });
           const webOutcome = JSON.parse(webResp.body);
-          assert.strictEqual(webOutcome.result, wfOutcome.result);
-          assert.strictEqual(webOutcome.errorMessage, wfOutcome.errorMessage);
-          assert.strictEqual(webResp.statusCode, wfOutcome.result ? 200 : 403);
+          // Issue-existence oracle neutralization: on an initialized suite, any key that is not
+          // matched in the suite (untracked, unsynced, or nonexistent) must receive ONE generic
+          // fail-closed block instead of the validator's real verdict, so a shared-secret caller
+          // cannot infer Jira issue existence. Matched keys keep full validator/engine parity.
+          const noVerdictUnmatched =
+            normalizedKey !== undefined &&
+            suite.initialized !== false &&
+            Array.isArray(suite.traceLinks) &&
+            suite.traceLinks.length > 0 &&
+            !isMatchedInSuite(normalizedKey, suite);
+          if (noVerdictUnmatched) {
+            assert.strictEqual(webOutcome.result, false);
+            assert.strictEqual(webResp.statusCode, 403);
+            assert.match(webOutcome.errorMessage, /not synced in the active compliance suite/);
+            assert.doesNotMatch(webOutcome.errorMessage, /404|was not found/);
+          } else {
+            assert.strictEqual(webOutcome.result, wfOutcome.result);
+            assert.strictEqual(webOutcome.errorMessage, wfOutcome.errorMessage);
+            assert.strictEqual(webResp.statusCode, wfOutcome.result ? 200 : 403);
+          }
         }
       }
     } finally {
@@ -735,12 +780,16 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     assert.strictEqual(uninitSummary.totalHazards, 0);
     assert.strictEqual(uninitSummary.releaseBlocked, true);
     assert.deepStrictEqual(uninitSummary.traceLinks, []);
+    assert.ok(Array.isArray(uninitSummary.nextSteps) && uninitSummary.nextSteps.length > 0);
+    assert.ok(typeof uninitSummary.partitionHint === 'string' && uninitSummary.partitionHint.length > 0);
 
     const uninitLookup = await McpToolService.getHazardLineage({ hazardKey: 'HAZ-101' });
     assert.strictEqual(uninitLookup.found, false);
     assert.strictEqual(uninitLookup.initialized, false);
     assert.strictEqual(uninitLookup.datasetMode, 'LIVE');
     assert.deepStrictEqual(uninitLookup.availableKeys, []);
+    assert.ok(Array.isArray(uninitLookup.nextSteps) && uninitLookup.nextSteps.length > 0);
+    assert.ok(typeof uninitLookup.partitionHint === 'string' && uninitLookup.partitionHint.length > 0);
 
     const { blockedLink, verifiedLink, sharedVerifiedLink, sharedBlockedSibling } = buildSampleLinks();
     const liveSuite = ComplianceEngine.generateComplianceReport(
@@ -755,6 +804,9 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     assert.strictEqual(summaryRes.initialized, true);
     assert.strictEqual(summaryRes.totalHazards, 3);
     assert.strictEqual(summaryRes.traceLinks.length, 4);
+    // Initialized suites never carry uninitialized-partition guidance
+    assert.strictEqual(summaryRes.nextSteps, undefined);
+    assert.strictEqual(summaryRes.partitionHint, undefined);
 
     // Unknown key surfaces availableKeys
     const missingRes = await McpToolService.getHazardLineage({ issueKey: 'UNKNOWN-999' });
@@ -767,6 +819,8 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
       specId: 'srs-104',
       testKey: 'TEST-88',
     });
+    assert.strictEqual(missingRes.nextSteps, undefined);
+    assert.strictEqual(missingRes.partitionHint, undefined);
 
     // All 9 canonical fields resolve case-insensitively
     for (const q of [
@@ -792,15 +846,6 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     assert.strictEqual(multiMatch.found, true);
     assert.ok(Array.isArray(multiMatch.matchedLinks));
     assert.strictEqual(multiMatch.matchedLinks.length, 2);
-
-    // Outside Forge runtime, spec owners are never queried even when cloudId + pageId are available
-    const noTwg = await McpToolService.getHazardLineage(
-      { hazardKey: 'HAZ-102' },
-      { cloudId: '12345678-1234-1234-1234-1234567890ab' }
-    );
-    assert.strictEqual(noTwg.found, true);
-    assert.strictEqual(noTwg.specOwners, undefined);
-    assert.strictEqual(noTwg.teamworkGraphStatus, undefined);
   });
 
   test.it('McpToolService.verifyIecCompliance enforces uninitialized fail-closed, multi-key contradiction fix, and LIVE keyword isolation', async () => {
@@ -814,6 +859,8 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     assert.strictEqual(uninitVerify.classCSummary.status, 'BLOCKED_BY_SAFETY_GATE');
     assert.strictEqual(uninitVerify.graphBlastRadius, undefined);
     assert.match(uninitVerify.activeViolations[0], /uninitialized/i);
+    assert.ok(Array.isArray(uninitVerify.nextSteps) && uninitVerify.nextSteps.length > 0);
+    assert.ok(typeof uninitVerify.partitionHint === 'string' && uninitVerify.partitionHint.length > 0);
 
     const { blockedLink, verifiedLink, sharedVerifiedLink, sharedBlockedSibling } = buildSampleLinks();
     const liveSuite = ComplianceEngine.generateComplianceReport(
@@ -848,6 +895,8 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     assert.deepStrictEqual(cleanRes.graphBlastRadius.blockedWorkItems, []);
     assert.match(cleanRes.remediationGuidance[0], /Configured traceability checks passed/);
     assert.doesNotMatch(cleanRes.remediationGuidance[0], /Authorized for 510\(k\)|CERTIFIED_READY/i);
+    assert.strictEqual(cleanRes.nextSteps, undefined);
+    assert.strictEqual(cleanRes.partitionHint, undefined);
 
     // Neither LIVE nor DEMO mode matches hardcoded keyword fallbacks ('oled', 'battery', 'voltage', 'flow', 'motor')
     const liveKeywordBlocked = await McpToolService.verifyIecCompliance({
@@ -913,11 +962,16 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
       {
         kvsMock,
         asUserImpl: () => ({
-          requestJira: async () =>
-            makeJsonResponse(200, {
+          requestJira: async (routeObj) => {
+            const url = String(routeObj?.value_ || routeObj || '');
+            if (url.includes('/rest/api/3/myself')) {
+              return makeJsonResponse(200, { accountId: 'user-no-browse', active: true });
+            }
+            return makeJsonResponse(200, {
               active: true,
               permissions: { BROWSE_PROJECTS: { havePermission: false } },
-            }),
+            });
+          },
           requestConfluence: async () => makeJsonResponse(200, { accountId: 'different-user' }),
         }),
       },
@@ -953,7 +1007,13 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
       {
         kvsMock,
         asUserImpl: () => ({
-          requestJira: async () => makeJsonResponse(200, { active: true, permissions: {} }),
+          requestJira: async (routeObj) => {
+            const url = String(routeObj?.value_ || routeObj || '');
+            if (url.includes('/rest/api/3/myself')) {
+              return makeJsonResponse(200, { accountId: 'acc-incomplete', active: true });
+            }
+            return makeJsonResponse(200, { active: true, permissions: {} });
+          },
           requestConfluence: async () => makeJsonResponse(200, {}),
         }),
       },
@@ -996,6 +1056,9 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
         asUserImpl: () => ({
           requestJira: async (url) => {
             const urlStr = url && typeof url.value_ === 'string' ? url.value_ : String(url || '');
+            if (urlStr.includes('/rest/api/3/myself')) {
+              return makeJsonResponse(200, { accountId: 'acc-alpha', active: true });
+            }
             if (urlStr.includes('BETA')) {
               return makeJsonResponse(200, {
                 active: true,
@@ -1071,11 +1134,16 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
       {
         kvsMock,
         asUserImpl: () => ({
-          requestJira: async () =>
-            makeJsonResponse(200, {
+          requestJira: async (routeObj) => {
+            const url = String(routeObj?.value_ || routeObj || '');
+            if (url.includes('/rest/api/3/myself')) {
+              return makeJsonResponse(200, { accountId: 'acc-authorized', active: true });
+            }
+            return makeJsonResponse(200, {
               active: true,
               permissions: { BROWSE_PROJECTS: { havePermission: true } },
-            }),
+            });
+          },
           requestConfluence: async () => makeJsonResponse(200, { accountId: 'acc-authorized' }),
         }),
       },
@@ -1096,6 +1164,42 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
       }
     );
 
+    // Uninitialized LIVE partition (Confluence KVS defect scenario): create-reverification-task
+    // fails closed with additive nextSteps/partitionHint guidance and never reaches Jira writes
+    const uninitCreateSuite = await SeederService.getUninitializedLiveSuite();
+    SeederService.getActiveComplianceSuite = async () => uninitCreateSuite;
+    await withForgeMocks(
+      {
+        kvsMock,
+        asUserImpl: () => ({
+          requestJira: async (routeObj) => {
+            const url = String(routeObj?.value_ || routeObj || '');
+            if (url.includes('/rest/api/3/myself')) {
+              return makeJsonResponse(200, { accountId: 'acc-uninit', active: true });
+            }
+            return makeJsonResponse(200, {
+              active: true,
+              permissions: {
+                BROWSE_PROJECTS: { havePermission: true },
+                CREATE_ISSUES: { havePermission: true },
+                EDIT_ISSUES: { havePermission: true },
+              },
+            });
+          },
+        }),
+      },
+      async () => {
+        const uninitCreate = await rovoActionHandler(
+          { hazardKey: 'HAZ-101' },
+          { moduleKey: 'create-reverification-task-action', accountId: 'acc-uninit', extension: { type: 'jira:projectPage' } }
+        );
+        assert.strictEqual(uninitCreate.error, 'Unable to execute MedTrace Rovo action.');
+        assert.ok(Array.isArray(uninitCreate.nextSteps) && uninitCreate.nextSteps.length > 0);
+        assert.ok(typeof uninitCreate.partitionHint === 'string' && uninitCreate.partitionHint.length > 0);
+        assert.strictEqual(uninitCreate.createdIssueKey, undefined);
+      }
+    );
+
     // Unexpected internal exceptions are sanitized before returning to Rovo
     SeederService.getActiveComplianceSuite = async () => {
       throw new Error('SECRET_INTERNAL_STACK_DETAIL');
@@ -1106,76 +1210,6 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     );
     assert.strictEqual(sanitizedErr.error, 'Unable to execute MedTrace Rovo action.');
     assert.doesNotMatch(sanitizedErr.error, /SECRET_INTERNAL_STACK_DETAIL/);
-  });
-
-  test.it('McpToolService.getHazardLineage queries Teamwork Graph for all unique matchedLinks pageIds up to cap', async () => {
-    const { blockedLink, verifiedLink } = buildSampleLinks();
-    const multiSpecLink1 = ComplianceEngine.evaluateTraceLink(
-      { ...verifiedLink.hazard, id: 'haz-mn', key: 'HAZ-MN' },
-      { ...verifiedLink.spec, id: 'srs-501', pageId: '50101', title: 'SRS-501' },
-      { ...verifiedLink.work, key: 'MN-10' },
-      verifiedLink.test,
-      verifiedLink.signature
-    );
-    const multiSpecLink2 = ComplianceEngine.evaluateTraceLink(
-      { ...blockedLink.hazard, id: 'haz-mn', key: 'HAZ-MN' },
-      { ...verifiedLink.spec, id: 'srs-502', pageId: '50102', title: 'SRS-502' },
-      { ...verifiedLink.work, key: 'MN-10' },
-      verifiedLink.test,
-      verifiedLink.signature
-    );
-    const suite = ComplianceEngine.generateComplianceReport(
-      [multiSpecLink1, multiSpecLink2],
-      'LIVE',
-      'M:N Lineage Suite',
-      { initialized: true }
-    );
-
-    const queriedAris = [];
-    const origAsUser = forgeApi.default.asUser;
-    const origRuntime = globalThis.__forge_runtime__;
-    globalThis.__forge_runtime__ = true;
-    forgeApi.default.asUser = () => ({
-      requestTeamworkGraph: async (_query, variables) => {
-        queriedAris.push(variables.id);
-        const pid = String(variables.id).split('/').pop();
-        return makeJsonResponse(200, {
-          data: {
-            confluencePageOwners: {
-              edges: [{ node: { __typename: 'AtlassianUser', accountId: `acc-${pid}`, name: `Owner ${pid}` } }],
-            },
-          },
-        });
-      },
-    });
-    try {
-      const defaultRes = await McpToolService.getHazardLineage(
-        { hazardKey: 'HAZ-MN' },
-        { suite, cloudId: '12345678-1234-1234-1234-1234567890ab' }
-      );
-      assert.strictEqual(defaultRes.found, true);
-      assert.strictEqual(queriedAris.length, 0);
-      assert.strictEqual(defaultRes.specOwners, undefined);
-
-      const res = await McpToolService.getHazardLineage(
-        { hazardKey: 'HAZ-MN' },
-        { suite, cloudId: '12345678-1234-1234-1234-1234567890ab', includeSpecOwners: true }
-      );
-      assert.strictEqual(res.found, true);
-      assert.strictEqual(res.teamworkGraphStatus, 'OK');
-      assert.deepStrictEqual(queriedAris, [
-        'ari:cloud:confluence:12345678-1234-1234-1234-1234567890ab:page/50101',
-        'ari:cloud:confluence:12345678-1234-1234-1234-1234567890ab:page/50102',
-      ]);
-      assert.deepStrictEqual(res.specOwners, [
-        { pageId: '50101', accountId: 'acc-50101', name: 'Owner 50101' },
-        { pageId: '50102', accountId: 'acc-50102', name: 'Owner 50102' },
-      ]);
-    } finally {
-      forgeApi.default.asUser = origAsUser;
-      if (origRuntime === undefined) delete globalThis.__forge_runtime__;
-      else globalThis.__forge_runtime__ = origRuntime;
-    }
   });
 
   test.it('rovoActionHandler supports create-reverification-task-action with CREATE_ISSUES RBAC and Jira issue linking', async () => {
@@ -1393,6 +1427,9 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
     const asUserImpl = () => ({
       requestJira: async (routeObj) => {
         const url = String(routeObj?.value_ || routeObj || '');
+        if (url.includes('/rest/api/3/myself')) {
+          return makeJsonResponse(200, { accountId: 'acc-acme-only', active: true });
+        }
         const match = url.match(/(?:projectKey|issueKey)=([A-Z0-9_-]+)/i);
         const keyOrProj = match ? match[1].toUpperCase().split('-')[0] : '';
         const allowed = !keyOrProj || !deniedProjects.has(keyOrProj);
@@ -1831,7 +1868,13 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
             requestJira: async () => makeJsonResponse(404, {}),
           }),
           asUserImpl: () => ({
-            requestJira: async () => makeJsonResponse(200, { active: true, permissions: { BROWSE_PROJECTS: { havePermission: true } } }),
+            requestJira: async (routeObj) => {
+              const url = String(routeObj?.value_ || routeObj || '');
+              if (url.includes('/rest/api/3/myself')) {
+                return makeJsonResponse(200, { accountId: 'acc-rovo-sync', active: true });
+              }
+              return makeJsonResponse(200, { active: true, permissions: { BROWSE_PROJECTS: { havePermission: true } } });
+            },
             requestConfluence: async () => makeJsonResponse(200, { accountId: 'acc-rovo-sync' }),
           }),
         },
@@ -1862,6 +1905,91 @@ test.describe('McpToolService & rovoActionHandler Integration Tests', () => {
       LiveIngestionService.syncFromAtlassian = originalSyncFromAtlassian;
       SeederService.getActiveComplianceSuite = originalGetActive;
     }
+  });
+
+  test.it('rovoActionHandler create-reverification-task fails closed with a DEMO-specific message on DEMO suites (no uninitialized partition hint)', async () => {
+    const kvsMock = createLocalMockKvs();
+    const demoSuite = ComplianceEngine.generateComplianceReport(
+      [ComplianceEngine.evaluateTraceLink(
+        { id: 'haz-demo-1', key: 'HAZ-101', title: 'Demo Hazard', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-104', status: 'ACTION_REQUIRED' },
+        { id: 'srs-104', pageId: '55104', title: 'SRS-104: Hardware Bolus Clamp', version: 3, sha256Hash: 'a'.repeat(64), lastSignedHash: 'a'.repeat(64), isSignatureInvalidated: false, contentSnippet: 'Demo spec', lastUpdated: '2026-11-20T00:00:00Z' },
+        { id: 'med-42', key: 'MED-42', title: 'Implement Bolus Clamp Driver', status: 'In Progress', assignee: 'Alice' },
+        { id: 't-101', testKey: 'TEST-101', title: 'Bolus Test', testType: 'Unit Test', status: 'PASSED', evidenceUrl: 'https://ci.example/1', executionDate: '2026-11-20T00:00:00Z' },
+        { id: 'sig-1', signedBy: '', signedAt: '', role: 'QA', meaning: '', artifactSha256: '', isValid: false },
+        undefined,
+        { linkId: 'link-demo-1' }
+      )],
+      'DEMO',
+      'Demo Suite'
+    );
+    const originalGetActive = SeederService.getActiveComplianceSuite;
+    SeederService.getActiveComplianceSuite = async () => demoSuite;
+
+    const jiraWriteBodies = [];
+    try {
+      await withForgeMocks(
+        {
+          kvsMock,
+          asUserImpl: () => ({
+            requestJira: async (routeObj, opts) => {
+              const url = String(routeObj?.value_ || routeObj || '');
+              if (url === '/rest/api/3/myself') {
+                return makeJsonResponse(200, { accountId: 'acc-demo-op', active: true });
+              }
+              if (url.startsWith('/rest/api/3/mypermissions')) {
+                return makeJsonResponse(200, {
+                  permissions: {
+                    BROWSE_PROJECTS: { havePermission: true },
+                    CREATE_ISSUES: { havePermission: true },
+                    EDIT_ISSUES: { havePermission: true },
+                  },
+                });
+              }
+              if (url === '/rest/api/3/issue' && opts?.method === 'POST') {
+                jiraWriteBodies.push(JSON.parse(opts.body));
+                return makeJsonResponse(201, { id: '50009', key: 'MED-150' });
+              }
+              return makeJsonResponse(404, {});
+            },
+          }),
+        },
+        async () => {
+          const demoRes = await rovoActionHandler(
+            { hazardKey: 'HAZ-101', issueKey: 'MED-42' },
+            { moduleKey: 'create-reverification-task-action', accountId: 'acc-demo-op', extension: { type: 'jira:projectPage', project: { key: 'MED' } } }
+          );
+          assert.match(demoRes.error, /DEMO data/i);
+          assert.match(demoRes.error, /switch the compliance suite to LIVE/i);
+          assert.strictEqual(demoRes.partitionHint, undefined, 'DEMO suites must not receive the uninitialized partition hint');
+          assert.ok(Array.isArray(demoRes.nextSteps) && demoRes.nextSteps.length > 0);
+          assert.strictEqual(demoRes.createdIssueKey, undefined);
+          assert.strictEqual(jiraWriteBodies.length, 0, 'DEMO guard must fire before any Jira writes');
+        }
+      );
+    } finally {
+      SeederService.getActiveComplianceSuite = originalGetActive;
+    }
+  });
+
+  test.it('McpToolService.verifyIecCompliance reports prDiffTruncated when the PR diff exceeds the scan cap', async () => {
+    const { blockedLink } = buildSampleLinks();
+    const liveSuite = ComplianceEngine.generateComplianceReport([blockedLink], 'LIVE', 'Diff Cap Suite', {
+      initialized: true,
+    });
+
+    const truncated = await McpToolService.verifyIecCompliance(
+      { prDiff: 'x'.repeat(100_001), issueKey: 'MED-42' },
+      { suite: liveSuite }
+    );
+    assert.strictEqual(truncated.prDiffTruncated, true);
+    assert.strictEqual(truncated.touchesSafetyCriticalCode, true);
+
+    const notTruncated = await McpToolService.verifyIecCompliance(
+      { prDiff: 'small diff touching MED-42', issueKey: 'MED-42' },
+      { suite: liveSuite }
+    );
+    assert.strictEqual(notTruncated.prDiffTruncated, undefined);
+    assert.strictEqual(notTruncated.touchesSafetyCriticalCode, true);
   });
 
   test.it('workflowValidatorHandler evaluates synced safety-labeled Test issues via test.testKey', async () => {

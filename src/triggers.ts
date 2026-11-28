@@ -10,6 +10,7 @@ import {
   sha256Hex,
 } from './crypto-utils';
 import { isForgeRuntime } from './runtime';
+import { resolveCloudId } from './teamwork-graph';
 import {
   BaselineMutationRecord,
   commitSuiteMutation,
@@ -392,6 +393,16 @@ export async function handleConfluencePageUpdatedTrigger(
         const resp = await api
           .asApp()
           .requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=storage`);
+        if (resp.status === 404) {
+          // A deleted page can never be a valid signed baseline: route through the shared
+          // not-found invalidation path instead of failing the whole trigger event.
+          const eventActor =
+            String(event?.atlassianId || event?.context?.accountId || '').trim() || undefined;
+          const affected = await invalidateSpecsForNotFoundPages([pageId], {
+            ...(eventActor ? { actorAccountId: eventActor } : {}),
+          });
+          return { processed: true, pageId, affectedHazards: affected };
+        }
         if (resp.status !== 200) {
           throw new Error(`Confluence trigger failed to fetch page ${pageId} (HTTP ${resp.status}).`);
         }
@@ -816,90 +827,121 @@ export async function reconcileConfluenceSpecsTrigger(
 
 /**
  * Invalidates Part 11 signatures on trace links whose Confluence spec page returned HTTP 404,
- * persists the mutation, and appends an immutable audit entry so release gates block immediately.
- * Fails closed (propagates the error) if the invalidation cannot be committed.
+ * persists the mutation (with INVALIDATE baseline updates mirrored from the drift path), and appends
+ * an immutable audit entry so release gates block immediately.
+ * Returns the affected hazard keys (empty when nothing matched). Fails closed (propagates the error)
+ * if the invalidation cannot be committed after CAS retries.
  */
 async function invalidateSpecsForNotFoundPages(
   pageIds: string[],
   options?: { actorAccountId?: string }
-): Promise<void> {
+): Promise<string[]> {
   const notFoundSet = new Set(pageIds.map((p) => p.trim()).filter(Boolean));
   if (notFoundSet.size === 0) {
-    return;
+    return [];
   }
 
-  const { summary: current, version } = await SeederService.getSuiteWithVersion();
-  const updatedLinks = current.traceLinks.map(cloneJsonValue);
-  const affectedHazards: string[] = [];
-  const affectedPageIds: string[] = [];
-  const eventNowIso = new Date().toISOString();
-  let mutated = false;
+  for (let attempt = 1; attempt <= MAX_CAS_RETRY_ATTEMPTS; attempt++) {
+    const { summary: current, version } = await SeederService.getSuiteWithVersion();
+    const updatedLinks = current.traceLinks.map(cloneJsonValue);
+    const affectedHazards: string[] = [];
+    const affectedPageIds: string[] = [];
+    const baselineUpdates: BaselineMutationRecord[] = [];
+    const eventNowIso = new Date().toISOString();
+    let mutated = false;
 
-  updatedLinks.forEach((link, idx) => {
-    const pid = typeof link.spec?.pageId === 'string' ? link.spec.pageId.trim() : '';
-    if (!pid || !notFoundSet.has(pid)) {
-      return;
+    updatedLinks.forEach((link, idx) => {
+      const pid = typeof link.spec?.pageId === 'string' ? link.spec.pageId.trim() : '';
+      if (!pid || !notFoundSet.has(pid)) {
+        return;
+      }
+
+      const hasPriorSignature = Boolean(
+        link.signature?.artifactSha256 ||
+          link.signature?.signedAt ||
+          link.signature?.signedBy ||
+          link.spec?.lastSignedHash
+      );
+      const signedMs = link.signature?.signedAt ? Date.parse(link.signature.signedAt) : NaN;
+      const invalidatedAt =
+        Number.isFinite(signedMs) && Date.now() <= signedMs
+          ? new Date(signedMs + 1).toISOString()
+          : eventNowIso;
+      const notFoundReason = `AUTOMATIC REVOCATION: Confluence specification page ${pid} no longer exists (HTTP 404); Part 11 signature invalidated and release blocked.`;
+
+      link.spec.isSignatureInvalidated = true;
+      link.signature.isValid = false;
+      if (hasPriorSignature) {
+        link.signature.invalidatedAt = link.signature.invalidatedAt || invalidatedAt;
+        link.signature.invalidationReason = notFoundReason;
+      }
+
+      // Mirror the drift path: persist an INVALIDATE baseline mutation so the signed baseline for the
+      // deleted page can never resurrect a valid approval. Missing baselines no-op harmlessly.
+      baselineUpdates.push(
+        buildBaselineMutationForInvalidation(
+          link.hazard.key,
+          link.spec.id,
+          pid,
+          link.spec.sha256Hash || '',
+          invalidatedAt,
+          notFoundReason
+        )
+      );
+
+      const evaluated = ComplianceEngine.reEvaluateLink(link, current.datasetMode);
+      updatedLinks[idx] = evaluated;
+      affectedHazards.push(evaluated.hazard.key);
+      affectedPageIds.push(pid);
+      mutated = true;
+    });
+
+    if (!mutated) {
+      return [];
     }
 
-    const hasPriorSignature = Boolean(
-      link.signature?.artifactSha256 ||
-        link.signature?.signedAt ||
-        link.signature?.signedBy ||
-        link.spec?.lastSignedHash
+    const updated = ComplianceEngine.generateComplianceReport(
+      updatedLinks,
+      current.datasetMode,
+      current.projectName,
+      {
+        initialized: current.initialized ?? true,
+        lastSyncedAt: current.lastSyncedAt,
+        syncIncomplete: current.syncIncomplete,
+        incompleteProjectKeys: current.incompleteProjectKeys,
+      }
     );
-    const signedMs = link.signature?.signedAt ? Date.parse(link.signature.signedAt) : NaN;
-    const invalidatedAt =
-      Number.isFinite(signedMs) && Date.now() <= signedMs
-        ? new Date(signedMs + 1).toISOString()
-        : eventNowIso;
 
-    link.spec.isSignatureInvalidated = true;
-    link.signature.isValid = false;
-    if (hasPriorSignature) {
-      link.signature.invalidatedAt = link.signature.invalidatedAt || invalidatedAt;
-      link.signature.invalidationReason =
-        `AUTOMATIC REVOCATION: Confluence specification page ${pid} no longer exists (HTTP 404); Part 11 signature invalidated and release blocked.`;
+    try {
+      await commitSuiteMutation({
+        summary: updated,
+        expectedVersion: version ?? 0,
+        baselineUpdates,
+        previousSuite: current,
+        auditEntry: {
+          actorAccountId: options?.actorAccountId || 'confluence-spec-not-found',
+          action: 'CONFLUENCE_PAGE_DRIFT',
+          targetKey: `page:${affectedPageIds[0]}`,
+          details: {
+            reason: 'CONFLUENCE_PAGE_NOT_FOUND',
+            notFoundPageIds: Array.from(new Set(affectedPageIds)),
+            affectedHazards: Array.from(new Set(affectedHazards)),
+          },
+          authMethod: 'FORGE_USER_SESSION',
+        },
+      });
+      return affectedHazards;
+    } catch (err: unknown) {
+      if (isConcurrencyError(err) && attempt < MAX_CAS_RETRY_ATTEMPTS) {
+        continue;
+      }
+      throw err;
     }
-
-    const evaluated = ComplianceEngine.reEvaluateLink(link, current.datasetMode);
-    updatedLinks[idx] = evaluated;
-    affectedHazards.push(evaluated.hazard.key);
-    affectedPageIds.push(pid);
-    mutated = true;
-  });
-
-  if (!mutated) {
-    return;
   }
 
-  const updated = ComplianceEngine.generateComplianceReport(
-    updatedLinks,
-    current.datasetMode,
-    current.projectName,
-    {
-      initialized: current.initialized ?? true,
-      lastSyncedAt: current.lastSyncedAt,
-      syncIncomplete: current.syncIncomplete,
-      incompleteProjectKeys: current.incompleteProjectKeys,
-    }
+  throw new Error(
+    `Failed to persist Confluence spec not-found invalidation after ${MAX_CAS_RETRY_ATTEMPTS} attempts.`
   );
-
-  await commitSuiteMutation({
-    summary: updated,
-    expectedVersion: version ?? 0,
-    previousSuite: current,
-    auditEntry: {
-      actorAccountId: options?.actorAccountId || 'confluence-spec-not-found',
-      action: 'CONFLUENCE_PAGE_DRIFT',
-      targetKey: `page:${affectedPageIds[0]}`,
-      details: {
-        reason: 'CONFLUENCE_PAGE_NOT_FOUND',
-        notFoundPageIds: Array.from(new Set(affectedPageIds)),
-        affectedHazards: Array.from(new Set(affectedHazards)),
-      },
-      authMethod: 'FORGE_USER_SESSION',
-    },
-  });
 }
 
 /**
@@ -1081,7 +1123,12 @@ export async function handleJiraIssueUpdatedTrigger(
           link.hazard.title = linked.linkedHazard.summary || link.hazard.title;
           link.hazard.source = 'JIRA_ISSUE';
           if (link.graphMetadata) {
-            link.graphMetadata.hazardAri = `ari:cloud:jira::issue/${linked.linkedHazard.key}`;
+            // Mirror the ingestion ARI shape: cloud-scoped Jira ARI carrying the numeric issue id.
+            const hazardCloudId =
+              resolveCloudId(linked.linkedHazard.self) || resolveCloudId(workIssue?.self);
+            link.graphMetadata.hazardAri = hazardCloudId
+              ? `ari:cloud:jira:${hazardCloudId}:issue/${linked.linkedHazard.id}`
+              : `ari:cloud:medtrace::iso14971-hazard/${linked.linkedHazard.key}`;
             link.graphMetadata.edgeType = linked.linkedHazard.relationshipLabel || link.graphMetadata.edgeType;
           }
         } else if (link.hazard.source === 'JIRA_ISSUE' && Array.isArray(workFields.issuelinks)) {
@@ -1208,6 +1255,29 @@ export async function handleJiraIssueUpdatedTrigger(
       }
 
       const hazardKeyChanged = (link.hazard?.key || '').trim().toUpperCase() !== hazKeyUpper;
+
+      // A relink moved the signed hazard identity: re-verify the Part 11 seal against the new hazard
+      // key so a stale isValid=true (sealed against the previous key) is never persisted.
+      if (
+        hazardKeyChanged &&
+        link.signature.isValid === true &&
+        typeof link.signature.signatureSeal === 'string' &&
+        link.signature.signatureSeal.trim() !== ''
+      ) {
+        const sealStillValid = ComplianceEngine.verifyPart11Seal(
+          link.hazard.key,
+          link.spec.id,
+          link.signature,
+          (process.env.MEDTRACE_PART11_SECRET || '').trim()
+        );
+        if (!sealStillValid) {
+          link.signature.isValid = false;
+          link.signature.invalidationReason =
+            link.signature.invalidationReason ||
+            `AUTOMATIC REVOCATION: Jira hazard relinked to ${link.hazard.key}; Part 11 seal no longer matches the signed hazard identity.`;
+        }
+      }
+
       const resolvedLinkId = hazardKeyChanged
         ? ComplianceEngine.buildTraceLinkId(link.hazard.key, link.spec.id, link.work?.key)
         : link.id;

@@ -1,6 +1,7 @@
 import React, { useId, useRef } from 'react';
 import { X, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { ComplianceSummary, TransitionResult } from '../types';
+import { linkMatchesIssueKey } from '../utils';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 
 export interface TransitionModalProps {
@@ -29,12 +30,11 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
   const evaluatedKey = (result.evaluatedIssueKey || '').trim().toUpperCase();
   const isEmptyGlobalSuite = !evaluatedKey && (summary.initialized === false || summary.totalHazards === 0);
   const isBlocked = !result.result || isEmptyGlobalSuite;
+  // Mirror the backend's shared issue-gate match (work key, hazard key, verification test
+  // key, and reverification task key) so Proof Test / hazard issues are recognized as
+  // linked instead of misreported as "Unlinked Issue Permitted".
   const matchedLinks = evaluatedKey
-    ? summary.traceLinks.filter(
-        (l) =>
-          (l.work?.key || '').toUpperCase() === evaluatedKey ||
-          (l.hazard?.key || '').toUpperCase() === evaluatedKey
-      )
+    ? summary.traceLinks.filter((l) => linkMatchesIssueKey(l, evaluatedKey))
     : [];
   const isLinkedIssue = matchedLinks.length > 0;
   const blockingReasons = summary.blockingReasons || [];

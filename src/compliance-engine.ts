@@ -63,6 +63,56 @@ function severityForRiskClass(riskClass: RiskClass): ComplianceState {
   return riskClass === 'CLASS_C' ? 'SAFETY_VIOLATION' : 'INCOMPLETE';
 }
 
+/**
+ * ISO 14971:2019 clause 5.5-style 5x5 risk matrix scores. Severity scores (CATASTROPHIC=5,
+ * CRITICAL=4, SERIOUS=3, MINOR=2) multiplied by probability scores (FREQUENT=5, PROBABLE=4,
+ * OCCASIONAL=3, REMOTE=2, IMPROBABLE=1): pairs scoring >= 20 fall in the unacceptable region
+ * (CATASTROPHIC x FREQUENT, CATASTROPHIC x PROBABLE, CRITICAL x FREQUENT) and must be mitigated
+ * before release; lower-scoring pairs sit in the ALARP/tolerable region and stay governed by the
+ * existing class-based rules. Missing severity/probability keeps the rule silent (backward
+ * compatible with legacy shards that omit the ISO 14971 risk-pair fields).
+ */
+const ISO14971_SEVERITY_SCORE: Record<NonNullable<IsoHazard['severity']>, number> = {
+  CATASTROPHIC: 5,
+  CRITICAL: 4,
+  SERIOUS: 3,
+  MINOR: 2,
+};
+
+const ISO14971_PROBABILITY_SCORE: Record<NonNullable<IsoHazard['probability']>, number> = {
+  FREQUENT: 5,
+  PROBABLE: 4,
+  OCCASIONAL: 3,
+  REMOTE: 2,
+  IMPROBABLE: 1,
+};
+
+const ISO14971_UNACCEPTABLE_RISK_SCORE = 20;
+
+function isUnacceptableIso14971RiskPair(
+  severity: NonNullable<IsoHazard['severity']>,
+  probability: NonNullable<IsoHazard['probability']>
+): boolean {
+  return (
+    ISO14971_SEVERITY_SCORE[severity] * ISO14971_PROBABILITY_SCORE[probability] >=
+    ISO14971_UNACCEPTABLE_RISK_SCORE
+  );
+}
+
+function hasPassedTestBinding(test: TraceLink['test'] | undefined): boolean {
+  return Boolean(test && test.status === 'PASSED');
+}
+
+function hasValidPart11Attestation(signature: TraceLink['signature'] | undefined): boolean {
+  return Boolean(
+    signature &&
+      signature.isValid === true &&
+      typeof signature.signedBy === 'string' &&
+      signature.signedBy.trim() !== '' &&
+      !isSignatureTimestampInvalidated(signature)
+  );
+}
+
 function hasPriorElectronicSignOff(signature: Part11Signature | undefined): boolean {
   if (!signature) {
     return false;
@@ -75,7 +125,7 @@ function hasPriorElectronicSignOff(signature: Part11Signature | undefined): bool
   );
 }
 
-function isLinkSignatureDrifted(link: TraceLink): boolean {
+function isLinkSignatureDrifted(link: Pick<TraceLink, 'spec' | 'signature'>): boolean {
   if (!link.spec || !link.signature) {
     return false;
   }
@@ -125,7 +175,7 @@ function buildSingleTriggerArtifact(
       title: rootLink.hazard.title,
       deltaReason: rootLink.hazard.severity
         ? `Hazard risk mitigation audit: ${rootLink.hazard.severity} risk`
-        : `IEC 62304 safety class audit: ${rootLink.hazard.riskClass.replace('_', ' ')}`,
+        : `IEC 62304 safety class audit: ${(rootLink.hazard.riskClass || 'CLASS_A').replace('_', ' ')}`,
     };
   }
   if (matchedType === 'WORK') {
@@ -427,6 +477,22 @@ export class ComplianceEngine {
       state = escalateComplianceState(state, severityForRiskClass(hazard.riskClass));
     }
 
+    // 3c. ISO 14971 Risk Matrix (clause 5.5): severity x probability pairs in the unacceptable
+    // region (product score >= 20) must be mitigated by a PASSED verification test binding AND a
+    // valid Part 11 signature. Missing severity/probability keeps the rule silent (backward
+    // compatible with legacy shards and LIVE ingestion, which omits fabricated risk pairs).
+    if (
+      hazard.severity !== undefined &&
+      hazard.probability !== undefined &&
+      isUnacceptableIso14971RiskPair(hazard.severity, hazard.probability) &&
+      (!hasPassedTestBinding(test) || !hasValidPart11Attestation(signature))
+    ) {
+      violations.push(
+        `ISO 14971 Risk Matrix Violation: Hazard [${hazard.key}] risk pair ${hazard.severity} x ${hazard.probability} falls in the unacceptable region of the 5x5 risk matrix and the link is unmitigated (no PASSED verification test or no valid Part 11 signature); reduce the risk to ALARP/tolerable with passing test evidence and a valid signature before release.`
+      );
+      state = escalateComplianceState(state, 'SAFETY_VIOLATION');
+    }
+
     // 4. FDA 21 CFR Part 11: Electronic Signature Hash, Validity & Seal Enforcement
     const hasPriorSignOff = hasPriorElectronicSignOff(signature);
     const hasHashDrift = Boolean(
@@ -443,7 +509,7 @@ export class ComplianceEngine {
       !signature.signedAt ||
       signature.signedAt.trim() === '' ||
       isSignatureTimestampInvalidated(signature) ||
-      (hasPriorSignOff && !hasHashDrift && isLinkSignatureDrifted({ spec, signature } as TraceLink));
+      (hasPriorSignOff && !hasHashDrift && isLinkSignatureDrifted({ spec, signature }));
 
     const part11Secret =
       typeof options?.part11Secret === 'string'
@@ -1006,8 +1072,8 @@ export class ComplianceEngine {
           edge: 'MITIGATES' as GraphEdgeType,
           to: `Hazard [${haz.key}]`,
           effect: isMitigationCompromised
-            ? `Safety mitigation compromised: ${haz.title} (${haz.riskClass.replace('_', ' ')}).`
-            : `Safety mitigation verified: ${haz.title} (${haz.riskClass.replace('_', ' ')}).`,
+            ? `Safety mitigation compromised: ${haz.title} (${(haz.riskClass || 'CLASS_A').replace('_', ' ')}).`
+            : `Safety mitigation verified: ${haz.title} (${(haz.riskClass || 'CLASS_A').replace('_', ' ')}).`,
         });
         if (isMitigationCompromised && !plannedHazardKeys.has(haz.key)) {
           plannedHazardKeys.add(haz.key);
@@ -1110,8 +1176,8 @@ export class ComplianceEngine {
       transitiveActionPlan.push('All traversed artifacts are verified and signed; no remediation required.');
     }
 
-    const hasClassC = affectedLinks.some((l) => l.hazard.riskClass === 'CLASS_C');
-    const hasClassB = affectedLinks.some((l) => l.hazard.riskClass === 'CLASS_B');
+    const hasClassC = affectedLinks.some((l) => (l.hazard?.riskClass || 'CLASS_A') === 'CLASS_C');
+    const hasClassB = affectedLinks.some((l) => (l.hazard?.riskClass || 'CLASS_A') === 'CLASS_B');
     const impactSeverity: BlastRadiusReport['impactSeverity'] = hasClassC
       ? 'CRITICAL_CATASTROPHIC'
       : hasClassB

@@ -60,7 +60,7 @@ forge install -e production --site <your-site>.atlassian.net --product confluenc
 
 When updating scopes (such as `write:page:confluence` for the explicit live proof SRS page) or manifest modules on an existing installation, pass `--upgrade` to `forge install` for both `--product jira` and `--product confluence`; added write scopes require user/admin major-version consent before the corresponding feature can execute. Because Forge partitions `@forge/kvs` storage per installed product/context and Atlassian-hosted `rovo:mcp` exposure is enabled per product in Connected apps, ensure live sync is initialized on the product partition you expose via `rovo:mcp`.
 
-Do not add future `app.rovo` metadata until the installed `@forge/manifest` schema accepts it; `@forge/manifest` `13.9.0` rejects unknown `app.rovo` properties. Follow [../03-mcp-integration/hosted-mcp-verification.md](../03-mcp-integration/hosted-mcp-verification.md) before changing that metadata.
+`app.rovo` metadata is mandatory since Nov 27 2026 for apps declaring `rovo:mcp` modules (enforced Jan 5 2027) and is declared in [manifest.yml](../../manifest.yml) (`tag: medtrace`); no released `@forge/manifest` schema accepts it yet, so offline validation relies on the documented schema shim in [../../scripts/validate-manifest.mjs](../../scripts/validate-manifest.mjs). Follow [../03-mcp-integration/hosted-mcp-verification.md](../03-mcp-integration/hosted-mcp-verification.md) before changing that metadata.
 
 ## 4. Bind the Jira Workflow Validator
 
@@ -105,12 +105,13 @@ bash scripts/rotate-mcp-secret.sh --help
 ```
 
 Key flags and behavior in `scripts/rotate-mcp-secret.sh`:
+- Required targeting: `-s <site>` (e.g. `-s your-site.atlassian.net`) and `-p <product>` (e.g. `-p Jira`) MUST be provided — the `FORGE_SITE` / `FORGE_PRODUCT` environment variables are accepted as fallbacks, and the script exits `2` with a clear `MISSING_SITE` / `MISSING_PRODUCT` error naming the missing flag when neither is present. There are no silent defaults: the real Forge CLI prompts for a site in non-TTY runs (`CI=true` exits 1), so targeting is always explicit.
 - `--skip-rotate` (`SKIP_ROTATE=1`): Read-only verification against existing endpoints without running `forge lint`, rotating secrets, deploying, or modifying `.env`.
-- Non-interactive shells: `forge webtrigger list` prompts for a site unless `FORGE_SITE` and `FORGE_PRODUCT` are set. The script resolves and validates every target webtrigger URL **before** rotating any secret and aborts (unless `--force`) if none resolve, so a secret is never rotated without a verification target. Set `FORGE_SITE=<your-site>.atlassian.net` before running.
+- The script resolves and validates every target webtrigger URL **before** rotating any secret and aborts (unless `--force`) if none resolve, so a secret is never rotated without a verification target.
 - `--skip-deploy` (`SKIP_DEPLOY=1`): Updates Forge variables and `.env` without running `forge deploy`.
-- `--force`: Continues if a target environment has no deployed webtrigger URL yet, provided at least one valid target URL resolves.
+- `--force`: Continues if no target webtrigger URL resolves at all, provided `MEDTRACE_WEBTRIGGER_URL` or `.env` supplies a valid verification target.
 - `--approve-major` (`FORGE_APPROVE_MAJOR=1`): Opts into `--approve MAJOR_VERSION_RULE` on `forge lint` and `forge deploy`.
-- Targets `ENVIRONMENTS` (default `"production development"`, falling back to `ENVIRONMENT` when unset) and supports `FORGE_SITE`, `FORGE_PRODUCT` (default `"Jira"`), `FORGE_BIN`, `MEDTRACE_ALLOW_INSECURE_LOCALHOST`, and `LEAKED_SECRET`.
+- Targets `ENVIRONMENTS` (default `"production"` only — development typically has zero installs; falls back to `ENVIRONMENT` when unset) and supports `FORGE_BIN`, `MEDTRACE_ALLOW_INSECURE_LOCALHOST`, and `LEAKED_SECRET`. An environment with no installs — or whose `forge webtrigger list` call fails (e.g. non-TTY prompt rejection) — is **skipped gracefully** with a notice while the remaining environments are still verified; it is not treated as a rotation failure.
 - Live verification proves: optional `LEAKED_SECRET` rejection (`401`), invalid HMAC signature rejection (`401`), valid `GET` (`200`), 4-step `POST {"action":"status"}` nonce replay protection (`200`/`409`/`409`/`200`), unknown `POST` action rejection (`400`), and `POST {"action":"verify-release-gate"}` (`200` with `result: true` or `403` with `result: false`).
 
 ## 8. Post-Install Live Ingestion

@@ -301,6 +301,7 @@ async function startRotateTestHarness(initialEnvConfigs) {
       url: cfg.omitUrl ? '' : `${baseUrl}/wt/${envName}`,
       webtriggerListFormat: cfg.webtriggerListFormat || 'array',
       failGetStatus: cfg.failGetStatus || null,
+      failWebtriggerList: cfg.failWebtriggerList || false,
       gateStatus: cfg.gateStatus ?? 200,
       gateBody: cfg.gateBody ?? { result: true },
       datasetMode: cfg.datasetMode || 'LIVE',
@@ -354,6 +355,11 @@ if (cmd === 'deploy') {
 if (cmd === 'webtrigger' && args[1] === 'list') {
   const envName = argValue(['-e', '--environment']);
   const cfg = state.envs[envName];
+  if (cfg && cfg.failWebtriggerList) {
+    // Mirror the real Forge CLI's non-TTY failure mode under CI=true
+    process.stderr.write('Prompts can not be meaningfully rendered in non-TTY\\n');
+    process.exit(1);
+  }
   if (!cfg || !cfg.url) {
     process.stdout.write('[]\\n');
     process.exit(0);
@@ -799,7 +805,7 @@ test('rotate-mcp-secret.sh: E2E multi-env rotation updates .env atomically (0600
   );
 
   try {
-    const res = await runProcess('bash', [ROTATE_SCRIPT], {
+    const res = await runProcess('bash', [ROTATE_SCRIPT, '-s', 'test-site.atlassian.net', '-p', 'Jira'], {
       cwd: harness.dir,
       env: buildCleanRotateEnv({
         FORGE_BIN: harness.mockForgeBin,
@@ -818,12 +824,22 @@ test('rotate-mcp-secret.sh: E2E multi-env rotation updates .env atomically (0600
     assert.match(res.stdout, /MEDTRACE_PART11_SECRET/);
     assert.match(res.stdout, /git filter-repo/);
 
-    // Verify Forge CLI calls: no hardcoded -s one-atlas-feur, no default --approve MAJOR_VERSION_RULE
+    // Verify Forge CLI calls: site/product come from the required -s/-p flags (no hardcoded site),
+    // and no default --approve MAJOR_VERSION_RULE is injected.
     const calls = harness.readForgeCalls();
     assert.ok(calls.some((c) => c[0] === 'whoami'));
     assert.ok(calls.some((c) => c.length === 1 && c[0] === 'lint'));
     assert.equal(calls.some((c) => c.includes('MAJOR_VERSION_RULE')), false);
-    assert.equal(calls.some((c) => c.includes('-s')), false);
+    assert.equal(calls.some((c) => c.includes('one-atlas-feur.atlassian.net')), false);
+    const wtListCall = calls.find((c) => c[0] === 'webtrigger' && c[1] === 'list');
+    assert.ok(
+      wtListCall &&
+        wtListCall.includes('-s') &&
+        wtListCall.includes('test-site.atlassian.net') &&
+        wtListCall.includes('-p') &&
+        wtListCall.includes('Jira'),
+      `Expected webtrigger list to carry -s/-p targeting, saw: ${JSON.stringify(wtListCall)}`
+    );
 
     const setProd = calls.find(
       (c) => c[0] === 'variables' && c[1] === 'set' && c.includes('production'),
@@ -934,6 +950,8 @@ test('rotate-mcp-secret.sh: multi-env does not exit early on first env failure a
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
         ENVIRONMENTS: 'production development',
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
@@ -947,7 +965,8 @@ test('rotate-mcp-secret.sh: multi-env does not exit early on first env failure a
     // Also verify new .env created from scratch received 0600 mode
     assert.equal(fs.statSync(envFilePath).mode & 0o777, 0o600);
 
-    // 2. When production has no webtrigger URL yet, non-force fails while --force succeeds after verifying development
+    // 2. When production has no webtrigger URL yet (no installs), it is skipped gracefully with a
+    //    notice while development is still verified — the run succeeds without --force.
     const state = harness.readState();
     state.envs.production.url = '';
     fs.writeFileSync(harness.stateFile, JSON.stringify(state, null, 2), 'utf8');
@@ -959,14 +978,23 @@ test('rotate-mcp-secret.sh: multi-env does not exit early on first env failure a
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
         ENVIRONMENTS: 'production development',
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
       }),
     });
-    assert.equal(noForceRes.code, 1);
-    assert.match(noForceRes.stdout, /Re-run with --force/);
+    assert.equal(noForceRes.code, 0, `stdout:\n${noForceRes.stdout}\nstderr:\n${noForceRes.stderr}`);
+    assert.match(noForceRes.stdout, /No webtrigger URL resolved for environment\(s\): production/);
+    assert.match(noForceRes.stdout, /skipped \(no installs or CLI unreachable\)/);
+    assert.match(noForceRes.stdout, /ALL LIVE CHECKS PASSED across 1 target\(s\)/);
+    assert.ok(
+      harness.requests.some((r) => r.env === 'development' && r.action === 'verify-release-gate'),
+      'development must still be verified when production is skipped',
+    );
 
+    // 3. --force continues to work and verifies the remaining environment
     const forceRes = await runProcess('bash', [ROTATE_SCRIPT, '--force'], {
       cwd: harness.dir,
       env: buildCleanRotateEnv({
@@ -974,12 +1002,15 @@ test('rotate-mcp-secret.sh: multi-env does not exit early on first env failure a
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
         ENVIRONMENTS: 'production development',
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
       }),
     });
     assert.equal(forceRes.code, 0, forceRes.stderr);
+    assert.match(forceRes.stdout, /ALL LIVE CHECKS PASSED across 1 target\(s\)/);
   } finally {
     await harness.cleanup();
   }
@@ -1013,6 +1044,8 @@ test('rotate-mcp-secret.sh: SKIP_ROTATE=1 is strictly read-only on .env and pars
         FORGE_BIN: harness.mockForgeBin,
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: 'true',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
@@ -1072,6 +1105,8 @@ test('rotate-mcp-secret.sh: rejects mismatched verify-release-gate payloads and 
         FORGE_BIN: harness.mockForgeBin,
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
@@ -1088,6 +1123,8 @@ test('rotate-mcp-secret.sh: rejects mismatched verify-release-gate payloads and 
         FORGE_BIN: harness.mockForgeBin,
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: '0',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
@@ -1105,6 +1142,8 @@ test('rotate-mcp-secret.sh: rejects mismatched verify-release-gate payloads and 
         FORGE_ENV_FILE: harness.missingForgeEnv,
         ENV_FILE: envFilePath,
         MEDTRACE_WEBTRIGGER_URL: 'http://example.com/wt',
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
         MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
         MOCK_FORGE_STATE_FILE: harness.stateFile,
         MOCK_FORGE_LOG_FILE: harness.logFile,
@@ -1118,7 +1157,7 @@ test('rotate-mcp-secret.sh: rejects mismatched verify-release-gate payloads and 
   }
 });
 
-test('rotate-mcp-secret.sh: honors ENVIRONMENT fallback, --skip-deploy, --approve-major, and optional FORGE_SITE', async () => {
+test('rotate-mcp-secret.sh: honors ENVIRONMENT fallback, --skip-deploy, and --approve-major with required site/product targeting', async () => {
   const harness = await startRotateTestHarness({
     staging: {
       activeSecret: 'staging-secret',
@@ -1165,6 +1204,141 @@ test('rotate-mcp-secret.sh: honors ENVIRONMENT fallback, --skip-deploy, --approv
     );
   } finally {
     await harness.cleanup();
+  }
+});
+
+test('rotate-mcp-secret.sh: fails fast with MISSING_SITE / MISSING_PRODUCT when -s/-p targeting is absent', async () => {
+  const harness = await startRotateTestHarness({
+    production: { activeSecret: 's', gateStatus: 200, gateBody: { result: true } },
+  });
+  const envFilePath = path.join(harness.dir, '.env');
+  const baseEnv = buildCleanRotateEnv({
+    FORGE_BIN: harness.mockForgeBin,
+    FORGE_ENV_FILE: harness.missingForgeEnv,
+    ENV_FILE: envFilePath,
+    MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
+    MOCK_FORGE_STATE_FILE: harness.stateFile,
+    MOCK_FORGE_LOG_FILE: harness.logFile,
+  });
+
+  try {
+    // 1. No -s and no FORGE_SITE -> MISSING_SITE exit 2 (also covers the -p requirement order)
+    const noSite = await runProcess('bash', [ROTATE_SCRIPT], { cwd: harness.dir, env: baseEnv });
+    assert.equal(noSite.code, 2);
+    assert.match(noSite.stderr, /MISSING_SITE: required flag -s <site>/);
+    assert.deepEqual(harness.readForgeCalls(), [], 'No forge calls may run without targeting');
+
+    // 2. -s provided but no -p / FORGE_PRODUCT -> MISSING_PRODUCT exit 2
+    const noProduct = await runProcess('bash', [ROTATE_SCRIPT, '-s', 'test-site.atlassian.net'], {
+      cwd: harness.dir,
+      env: baseEnv,
+    });
+    assert.equal(noProduct.code, 2);
+    assert.match(noProduct.stderr, /MISSING_PRODUCT: required flag -p <product>/);
+
+    // 3. FORGE_SITE env present but product missing -> MISSING_PRODUCT exit 2
+    const envOnlySite = await runProcess('bash', [ROTATE_SCRIPT], {
+      cwd: harness.dir,
+      env: buildCleanRotateEnv({ ...baseEnv, FORGE_SITE: 'test-site.atlassian.net' }),
+    });
+    assert.equal(envOnlySite.code, 2);
+    assert.match(envOnlySite.stderr, /MISSING_PRODUCT/);
+
+    // 4. Dangling -s flag without a value -> MISSING_SITE exit 2
+    const danglingFlag = await runProcess('bash', [ROTATE_SCRIPT, '-s'], { cwd: harness.dir, env: baseEnv });
+    assert.equal(danglingFlag.code, 2);
+    assert.match(danglingFlag.stderr, /MISSING_SITE/);
+
+    // 5. -h still exits 0 without requiring the flags
+    const help = await runProcess('bash', [ROTATE_SCRIPT, '--help'], { cwd: harness.dir, env: baseEnv });
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /-s <site>/);
+    assert.match(help.stdout, /MISSING_SITE|No silent defaults|-p <product>/);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('rotate-mcp-secret.sh: skips no-install environments gracefully and rides out forge webtrigger list failures', async () => {
+  // Harness A: production genuinely has no installs (no webtrigger URL) -> skip notice, exit 0
+  const harnessNoInstall = await startRotateTestHarness({
+    production: { activeSecret: 'prod-secret', omitUrl: true },
+    development: {
+      activeSecret: 'dev-secret',
+      gateStatus: 403,
+      gateBody: { result: false, datasetMode: 'DEMO' },
+    },
+  });
+  try {
+    const res = await runProcess('bash', [ROTATE_SCRIPT, '--skip-rotate'], {
+      cwd: harnessNoInstall.dir,
+      env: buildCleanRotateEnv({
+        FORGE_BIN: harnessNoInstall.mockForgeBin,
+        FORGE_ENV_FILE: harnessNoInstall.missingForgeEnv,
+        ENV_FILE: path.join(harnessNoInstall.dir, '.env'),
+        ENVIRONMENTS: 'production development',
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
+        MEDTRACE_MCP_SECRET: 'dev-secret',
+        MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
+        MOCK_FORGE_STATE_FILE: harnessNoInstall.stateFile,
+        MOCK_FORGE_LOG_FILE: harnessNoInstall.logFile,
+      }),
+    });
+    assert.equal(res.code, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    assert.match(res.stdout, /No webtrigger URL resolved for environment\(s\): production/);
+    assert.match(res.stdout, /skipped \(no installs or CLI unreachable\)/);
+    assert.match(res.stdout, /ALL LIVE CHECKS PASSED across 1 target\(s\)/);
+    assert.ok(
+      harnessNoInstall.requests.some((r) => r.env === 'development' && r.action === 'verify-release-gate'),
+      'development must be verified even when production has no installs',
+    );
+    assert.equal(
+      harnessNoInstall.requests.some((r) => r.env === 'production'),
+      false,
+      'production must not receive any HTTP probes when skipped',
+    );
+  } finally {
+    await harnessNoInstall.cleanup();
+  }
+
+  // Harness B: forge webtrigger list itself exits 1 for production (non-TTY prompt failure)
+  // -> the graceful `|| true` capture routes it to the skip branch instead of aborting.
+  const harnessCliFail = await startRotateTestHarness({
+    production: { activeSecret: 'prod-secret', failWebtriggerList: true, omitUrl: true },
+    development: {
+      activeSecret: 'dev-secret',
+      gateStatus: 403,
+      gateBody: { result: false, datasetMode: 'DEMO' },
+    },
+  });
+  try {
+    const res = await runProcess('bash', [ROTATE_SCRIPT, '--skip-rotate'], {
+      cwd: harnessCliFail.dir,
+      env: buildCleanRotateEnv({
+        FORGE_BIN: harnessCliFail.mockForgeBin,
+        FORGE_ENV_FILE: harnessCliFail.missingForgeEnv,
+        ENV_FILE: path.join(harnessCliFail.dir, '.env'),
+        ENVIRONMENTS: 'production development',
+        FORGE_SITE: 'test-site.atlassian.net',
+        FORGE_PRODUCT: 'Jira',
+        MEDTRACE_MCP_SECRET: 'dev-secret',
+        MEDTRACE_ALLOW_INSECURE_LOCALHOST: '1',
+        MOCK_FORGE_STATE_FILE: harnessCliFail.stateFile,
+        MOCK_FORGE_LOG_FILE: harnessCliFail.logFile,
+      }),
+    });
+    assert.equal(res.code, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    assert.match(res.stderr, /forge webtrigger list failed for environment 'production'/);
+    assert.match(res.stderr, /Prompts can not be meaningfully rendered in non-TTY/);
+    assert.match(res.stdout, /skipped \(no installs or CLI unreachable\)/);
+    assert.match(res.stdout, /ALL LIVE CHECKS PASSED across 1 target\(s\)/);
+    assert.ok(
+      harnessCliFail.requests.some((r) => r.env === 'development' && r.action === 'verify-release-gate'),
+      'development must still be verified when production webtrigger listing fails',
+    );
+  } finally {
+    await harnessCliFail.cleanup();
   }
 });
 

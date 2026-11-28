@@ -620,7 +620,42 @@ test.describe('MCP Server Unit Helpers (Task MCP-1..MCP-3)', () => {
       method: 'tools/call',
       params: { name: 'no_such_tool', arguments: {} },
     });
-    assert.strictEqual(unknownTool.error.code, -32601);
+    assert.strictEqual(unknownTool.error.code, -32602);
+
+    // MCP initialize negotiation: echo a supported requested version, fall back to the newest
+    // supported version for unsupported or missing requests.
+    const initEcho = await mcpModule.handleMessage({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    });
+    assert.strictEqual(initEcho.result.protocolVersion, '2025-03-26');
+    assert.deepStrictEqual(initEcho.result.capabilities, { tools: {} });
+
+    const initUnsupported = await mcpModule.handleMessage({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'initialize',
+      params: { protocolVersion: '1900-01-01' },
+    });
+    assert.strictEqual(initUnsupported.result.protocolVersion, '2025-06-18');
+
+    const initMissingVersion = await mcpModule.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'initialize',
+      params: {},
+    });
+    assert.strictEqual(initMissingVersion.result.protocolVersion, '2025-06-18');
+
+    const initOldestEcho = await mcpModule.handleMessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05' },
+    });
+    assert.strictEqual(initOldestEcho.result.protocolVersion, '2024-11-05');
 
     for (const badArgs of [null, [], 'x', 42]) {
       const badParamsRes = await mcpModule.handleMessage({
@@ -905,7 +940,7 @@ test.describe('MCP Server Stdio E2E with Authenticated HMAC/Nonce Webtrigger (Ta
     });
 
     try {
-      const initRes = await proc.rpc(1, 'initialize', {});
+      const initRes = await proc.rpc(1, 'initialize', { protocolVersion: '2024-11-05' });
       assert.strictEqual(initRes.result.protocolVersion, '2024-11-05');
       assert.strictEqual(initRes.result.serverInfo.name, 'medtrace-mcp-server');
 
@@ -1102,6 +1137,118 @@ test.describe('MCP Server Stdio E2E with Authenticated HMAC/Nonce Webtrigger (Ta
       assert.strictEqual(timeoutBody.errorType, 'TIMEOUT');
       assert.strictEqual(timeoutBody.httpStatus, 0);
       assert.match(timeoutBody.error, /timed out after 1000ms/);
+    } finally {
+      await proc.stop();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      await srv.close();
+    }
+  });
+
+  test.it('rejects non-string string-typed args locally (-32602), guards malformed cloud payloads, reports remediated honestly, and surfaces prDiffTruncated', async () => {
+    const secret = 'payload-guard-secret';
+    const srv = await startAuthenticatedWebtriggerServer(secret);
+    const { tmpRoot, isolatedEntry } = createIsolatedMcpDir('');
+    const proc = spawnMcpChild(isolatedEntry, tmpRoot, {
+      MEDTRACE_MCP_SECRET: secret,
+      MEDTRACE_WEBTRIGGER_URL: srv.url,
+      MEDTRACE_ALLOW_INSECURE_LOCALHOST: 'true',
+    });
+
+    try {
+      // 1. Non-string values for string-typed args are rejected locally with -32602 (0 HTTP calls)
+      const beforeHttp = srv.requests.length;
+      for (const [tool, args] of [
+        ['medtrace_get_hazard_lineage', { hazardKey: 42 }],
+        ['medtrace_get_hazard_lineage', { issueKey: { bad: true } }],
+        ['medtrace_verify_iec_compliance', { prDiff: 42 }],
+        ['medtrace_verify_iec_compliance', { componentName: ['array'] }],
+        ['medtrace_verify_iec_compliance', { issueKey: 7 }],
+        ['medtrace_remediate_safety_gap', { hazardKey: 42, simulate: true, attestationConfirmed: true }],
+      ]) {
+        const res = await proc.rpc(1, 'tools/call', { name: tool, arguments: args });
+        assert.strictEqual(res.error.code, -32602, `${tool} ${JSON.stringify(args)} must be -32602`);
+        assert.match(res.error.message, /must be a string when provided/);
+      }
+      assert.equal(srv.requests.length, beforeHttp, 'Local type validation must make 0 HTTP calls');
+
+      // 2. Malformed (non-object) verify payload -> BACKEND_ERROR 502, not a fake success
+      srv.state.onRequest = (record) => {
+        if (record.body?.action === 'verify') {
+          return { status: 200, body: [] }; // serialized as "[]"; not a plain object
+        }
+        return null;
+      };
+      const nullVerify = await proc.rpc(2, 'tools/call', {
+        name: 'medtrace_verify_iec_compliance',
+        arguments: { issueKey: 'MED-42' },
+      });
+      assert.strictEqual(nullVerify.result.isError, true);
+      const nullVerifyBody = JSON.parse(nullVerify.result.content[0].text);
+      assert.strictEqual(nullVerifyBody.source, 'BACKEND_ERROR');
+      assert.strictEqual(nullVerifyBody.errorType, 'UPSTREAM_ERROR');
+      assert.strictEqual(nullVerifyBody.httpStatus, 502);
+      assert.match(nullVerifyBody.error, /Malformed IEC compliance verification response/);
+
+      // 3. Malformed (array) remediate payload -> BACKEND_ERROR 502
+      srv.state.onRequest = (record) => {
+        if (record.body?.action === 'remediate') {
+          return { status: 200, body: [{ unexpected: true }] };
+        }
+        return null;
+      };
+      const arrayRem = await proc.rpc(3, 'tools/call', {
+        name: 'medtrace_remediate_safety_gap',
+        arguments: { hazardKey: 'HAZ-101', simulate: true, attestationConfirmed: true },
+      });
+      assert.strictEqual(arrayRem.result.isError, true);
+      const arrayRemBody = JSON.parse(arrayRem.result.content[0].text);
+      assert.strictEqual(arrayRemBody.source, 'BACKEND_ERROR');
+      assert.strictEqual(arrayRemBody.httpStatus, 502);
+      assert.match(arrayRemBody.error, /Malformed remediation response/);
+
+      // 4. Remediate 200 without a suite summary must report remediated: false honestly
+      srv.state.onRequest = (record) => {
+        if (record.body?.action === 'remediate') {
+          return { status: 200, body: { ok: true } };
+        }
+        return null;
+      };
+      const noSummaryRem = await proc.rpc(4, 'tools/call', {
+        name: 'medtrace_remediate_safety_gap',
+        arguments: { hazardKey: 'HAZ-101', simulate: true, attestationConfirmed: true },
+      });
+      assert.strictEqual(noSummaryRem.result.isError, undefined);
+      const noSummaryBody = JSON.parse(noSummaryRem.result.content[0].text);
+      assert.strictEqual(noSummaryBody.remediated, false);
+      assert.equal(noSummaryBody.datasetMode, undefined);
+      assert.equal(noSummaryBody.summary, undefined);
+      assert.strictEqual(noSummaryBody.hazardKey, 'HAZ-101');
+
+      // 5. prDiffTruncated from the webtrigger verify response is surfaced verbatim
+      srv.state.onRequest = (record) => {
+        if (record.body?.action === 'verify') {
+          return {
+            status: 200,
+            body: {
+              datasetMode: 'LIVE',
+              initialized: true,
+              configuredChecksPassed: false,
+              touchesSafetyCriticalCode: true,
+              affectedHazards: ['HAZ-101'],
+              prDiffTruncated: true,
+            },
+          };
+        }
+        return null;
+      };
+      const truncatedVerify = await proc.rpc(5, 'tools/call', {
+        name: 'medtrace_verify_iec_compliance',
+        arguments: { prDiff: 'x'.repeat(20) },
+      });
+      assert.strictEqual(truncatedVerify.result.isError, undefined);
+      const truncatedBody = JSON.parse(truncatedVerify.result.content[0].text);
+      assert.strictEqual(truncatedBody.prDiffTruncated, true);
+      assert.strictEqual(truncatedBody.source, 'Atlassian Cloud (Forge KVS - LIVE)');
     } finally {
       await proc.stop();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

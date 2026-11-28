@@ -4,7 +4,7 @@ Single source of truth for any AI agent working in this repository. Read this fi
 
 ## Project Snapshot
 
-- **Stack:** TypeScript, Node.js (nodejs22.x Forge runtime), React 18, Vite, `@xyflow/react`, Atlassian Forge CLI v15
+- **Stack:** TypeScript, Node.js (nodejs22.x Forge runtime), React 18, Vite, `@xyflow/react`, Atlassian Forge CLI v16
 - **Package manager:** npm
 - **Environment setup:** `npm install && cd static/frontend && npm install && cd ../..`
 - **Run / dev:** `forge tunnel`

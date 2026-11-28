@@ -16,7 +16,6 @@ import {
   hasJiraBrowsePermissionForCaller,
   redactBlastRadiusReport,
 } from './seeder-identity';
-import { fetchSpecOwnersFromTeamworkGraph, resolveConfluenceCloudId } from './teamwork-graph';
 import {
   BlastRadiusReport,
   ComplianceSummary,
@@ -25,13 +24,26 @@ import {
   JiraWorkItem,
   Part11Signature,
   RiskClass,
-  SpecOwnerRef,
   TraceLink,
   VerificationTest,
 } from './types';
 
 const SHORT_SAFETY_TOKEN_RE = /^(?:pwm|mcu|adc|dac|hil|srs|iso|iec|fda|cfr|sha|crc|spi|i2c|can|ble|rtc|wdt|dma|isr)$/i;
 const MAX_ROVO_TEXT_SCAN_CHARS = 100_000;
+
+/**
+ * Additive fail-closed guidance for MCP/Rovo tools invoked against an uninitialized product
+ * partition. Dual-installed Jira+Confluence sites keep one KVS partition per product; an empty
+ * fail-closed response means the queried partition holds no suite data (nothing was simulated
+ * or fabricated). Strictly advisory: never fabricates suite data and never flips fail-closed state.
+ */
+const UNINITIALIZED_PARTITION_NEXT_STEPS = [
+  'Run Live Sync or Create Live Proof Chain from a Jira project page (Apps → MedTrace IEC 62304).',
+  'In Atlassian Administration → Connected apps, enable external MCP exposure for the Jira product so this endpoint uses the initialized partition.',
+  'Re-invoke this tool.',
+];
+const UNINITIALIZED_PARTITION_HINT =
+  'Dual-installed Jira + Confluence sites keep separate KVS partitions per product: this endpoint read its own product partition and found it uninitialized (initialized: false, zero trace links). Fail-closed means no suite data exists there and nothing was simulated; run Sync Live Atlassian in the MedTrace UI inside the matching product (Jira or Confluence) to initialize that partition.';
 
 const STOP_WORDS = new Set([
   'with', 'from', 'that', 'this', 'must', 'every', 'during', 'within', 'clause',
@@ -72,8 +84,6 @@ export interface HazardLineageFoundResponse {
   signature: Part11Signature;
   complianceState: TraceLink['complianceState'];
   violations: string[];
-  specOwners?: SpecOwnerRef[];
-  teamworkGraphStatus?: 'OK' | 'EMPTY' | 'ERROR';
 }
 
 export interface HazardLineageNotFoundResponse {
@@ -88,6 +98,8 @@ export interface HazardLineageNotFoundResponse {
     specId: string;
     testKey: string;
   }>;
+  nextSteps?: string[];
+  partitionHint?: string;
 }
 
 export interface HazardLineageSummaryResponse {
@@ -111,6 +123,8 @@ export interface HazardLineageSummaryResponse {
     complianceState: TraceLink['complianceState'];
     signatureValid: boolean;
   }>;
+  nextSteps?: string[];
+  partitionHint?: string;
 }
 
 export type HazardLineageResponse =
@@ -133,6 +147,10 @@ export interface IecComplianceVerificationResponse {
   affectedHazards: string[];
   activeViolations: string[];
   remediationGuidance: string[];
+  nextSteps?: string[];
+  partitionHint?: string;
+  /** True when the caller-supplied PR diff exceeded the scan cap and was truncated before matching. */
+  prDiffTruncated?: boolean;
   graphBlastRadius?: {
     trigger: string;
     severity: BlastRadiusReport['impactSeverity'];
@@ -176,6 +194,8 @@ export interface RovoActionPayload extends RovoActionInputs {
 export interface RovoActionErrorResponse {
   error: string;
   availableTools?: string[];
+  nextSteps?: string[];
+  partitionHint?: string;
 }
 
 class RovoAuthError extends Error {
@@ -477,9 +497,7 @@ export class McpToolService {
     },
     options?: {
       suite?: ComplianceSummary;
-      cloudId?: string;
       includeAvailableKeys?: boolean;
-      includeSpecOwners?: boolean;
     }
   ): Promise<HazardLineageResponse> {
     let suite = options?.suite ?? (await SeederService.getActiveComplianceSuite());
@@ -528,28 +546,6 @@ export class McpToolService {
           complianceState: match.complianceState,
           violations: match.violations,
         };
-        const pageIds = matches
-          .filter((m) => !m.spec.specRestricted)
-          .map((m) => (typeof m.spec.pageId === 'string' ? m.spec.pageId.trim() : ''))
-          .filter(Boolean);
-        const cloudId = typeof options?.cloudId === 'string' ? options.cloudId.trim() : '';
-        if (options?.includeSpecOwners === true && isForgeRuntime() && cloudId && pageIds.length > 0) {
-          try {
-            const { owners, status } = await fetchSpecOwnersFromTeamworkGraph(
-              api.asUser(),
-              cloudId,
-              pageIds
-            );
-            found.specOwners = owners;
-            found.teamworkGraphStatus = status;
-          } catch (err: unknown) {
-            console.warn(
-              '[TeamworkGraph] specOwners lineage fetch notice:',
-              err instanceof Error ? err.message : String(err)
-            );
-            found.teamworkGraphStatus = 'ERROR';
-          }
-        }
         return found;
       }
 
@@ -559,6 +555,12 @@ export class McpToolService {
         initialized,
         queriedKey: lookupKey,
         message: `No trace link found for key "${lookupKey}" in project "${suite.projectName}".`,
+        ...(initialized
+          ? {}
+          : {
+              nextSteps: UNINITIALIZED_PARTITION_NEXT_STEPS,
+              partitionHint: UNINITIALIZED_PARTITION_HINT,
+            }),
         ...(options?.includeAvailableKeys !== false
           ? {
               availableKeys: suite.traceLinks.map((l) => ({
@@ -593,6 +595,12 @@ export class McpToolService {
         complianceState: l.complianceState,
         signatureValid: l.signature.isValid,
       })),
+      ...(initialized
+        ? {}
+        : {
+            nextSteps: UNINITIALIZED_PARTITION_NEXT_STEPS,
+            partitionHint: UNINITIALIZED_PARTITION_HINT,
+          }),
     };
   }
 
@@ -650,15 +658,15 @@ export class McpToolService {
         remediationGuidance: [
           'Run Sync Live Atlassian in the MedTrace UI before verifying IEC 62304 compliance.',
         ],
+        nextSteps: UNINITIALIZED_PARTITION_NEXT_STEPS,
+        partitionHint: UNINITIALIZED_PARTITION_HINT,
         graphBlastRadius: undefined,
       };
     }
 
     const rawPrDiff = typeof inputs?.prDiff === 'string' ? inputs.prDiff : '';
-    const prDiff =
-      rawPrDiff.length > MAX_ROVO_TEXT_SCAN_CHARS
-        ? rawPrDiff.slice(0, MAX_ROVO_TEXT_SCAN_CHARS)
-        : rawPrDiff;
+    const prDiffTruncated = rawPrDiff.length > MAX_ROVO_TEXT_SCAN_CHARS;
+    const prDiff = prDiffTruncated ? rawPrDiff.slice(0, MAX_ROVO_TEXT_SCAN_CHARS) : rawPrDiff;
     const rawComponentName = typeof inputs?.componentName === 'string' ? inputs.componentName : '';
     const componentName =
       rawComponentName.length > MAX_ROVO_TEXT_SCAN_CHARS
@@ -801,6 +809,7 @@ export class McpToolService {
           : ['None (No matched safety-critical artifacts in change scope)'],
       activeViolations,
       remediationGuidance: guidance,
+      ...(prDiffTruncated ? { prDiffTruncated: true } : {}),
       graphBlastRadius: blastRadius
         ? {
             trigger: blastRadius.triggerArtifact.title,
@@ -980,6 +989,29 @@ export async function rovoActionHandler(
         }
       }
 
+      // Uninitialized product partition (e.g. Confluence KVS partition on dual-installed sites):
+      // fail closed with additive partition guidance before any Jira writes. The seeder's own gate
+      // throws and sanitizes to the same generic error; this short-circuit only adds nextSteps/partitionHint.
+      const activeCreateSuite = scopedAuth?.unredactedSuite;
+      if (activeCreateSuite && activeCreateSuite.datasetMode === 'DEMO') {
+        console.log('[MedTrace RovoAction] Blocked create-reverification-task against DEMO data');
+        return {
+          error:
+            'Unable to execute MedTrace Rovo action: write actions are disabled against DEMO data; switch the compliance suite to LIVE before creating re-verification tasks.',
+          nextSteps: [
+            'Run Sync Live Atlassian from the MedTrace Jira project page to switch the suite to LIVE, then re-invoke this tool.',
+          ],
+        };
+      }
+      if (activeCreateSuite && activeCreateSuite.initialized === false) {
+        console.log('[MedTrace RovoAction] Blocked create-reverification-task on uninitialized partition');
+        return {
+          error: 'Unable to execute MedTrace Rovo action.',
+          nextSteps: UNINITIALIZED_PARTITION_NEXT_STEPS,
+          partitionHint: UNINITIALIZED_PARTITION_HINT,
+        };
+      }
+
       const created = await SeederService.createReverificationTask({
         hazardKey: sanitizedInputs.hazardKey,
         issueKey: sanitizedInputs.issueKey,
@@ -1037,23 +1069,12 @@ export async function rovoActionHandler(
     }
 
     if (actionKey === 'get-hazard-lineage-action' || actionKey === 'get-hazard-lineage') {
-      const rawCloudId = context?.cloudId ?? payloadCtx?.cloudId;
-      const contextCloudId = typeof rawCloudId === 'string' && rawCloudId.trim() ? rawCloudId.trim() : undefined;
-      const extensionType = String(ctx.extension?.type ?? payloadCtx?.extension?.type ?? '').toLowerCase();
-      const cloudId = extensionType.startsWith('confluence')
-        ? contextCloudId
-        : resolveConfluenceCloudId();
       const res = await McpToolService.getHazardLineage(
         {
           issueKey: sanitizedInputs.issueKey,
           hazardKey: sanitizedInputs.hazardKey,
         },
-        scopedAuth || cloudId
-          ? {
-              ...(scopedAuth ? { suite: scopedAuth.outboundSuite } : {}),
-              ...(cloudId ? { cloudId } : {}),
-            }
-          : undefined
+        scopedAuth ? { suite: scopedAuth.outboundSuite } : undefined
       );
       console.log('[MedTrace RovoAction] Completed:', {
         actionKey,

@@ -1,3 +1,5 @@
+import type { AuditLogEntry, TraceLink } from './types';
+
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
@@ -85,4 +87,70 @@ export function hasPriorSignature(sig?: {
   invalidatedAt?: string;
 }): boolean {
   return Boolean(sig && (sig.artifactSha256 || sig.signedBy || sig.signedAt || sig.invalidatedAt));
+}
+
+/** Agreed Part 11 signature badge state shared by graph nodes, the trace matrix, and the inspection drawer. */
+export type SignatureBadgeState = 'valid' | 'invalidated' | 'unsigned';
+
+/**
+ * Single source of truth for the Part 11 signature badge state:
+ * - `valid` — the attestation hash still matches the current artifact.
+ * - `invalidated` — prior signing/invalidation metadata exists but the signature is no longer valid (drift/revocation).
+ * - `unsigned` — never signed (no prior signature metadata).
+ */
+export function getSignatureBadgeState(sig?: {
+  isValid?: boolean;
+  artifactSha256?: string;
+  signedBy?: string;
+  signedAt?: string;
+  invalidatedAt?: string;
+}): SignatureBadgeState {
+  if (sig?.isValid === true) {
+    return 'valid';
+  }
+  if (hasPriorSignature(sig)) {
+    return 'invalidated';
+  }
+  return 'unsigned';
+}
+
+/**
+ * Mirrors the backend issue-release gate match (`ComplianceEngine.linkMatchesIssueKey`,
+ * src/compliance-engine.ts): a trace link matches an issue key when the key equals the
+ * link's Jira work item key, hazard key, verification test key, or reverification task key
+ * (trimmed, case-insensitive across all four).
+ */
+export function linkMatchesIssueKey(link: TraceLink, issueKey: string): boolean {
+  const cleanUpperKey = (issueKey || '').trim().toUpperCase();
+  if (!cleanUpperKey) {
+    return false;
+  }
+  return (
+    (link.work?.key || '').trim().toUpperCase() === cleanUpperKey ||
+    (link.hazard?.key || '').trim().toUpperCase() === cleanUpperKey ||
+    (link.test?.testKey || '').trim().toUpperCase() === cleanUpperKey ||
+    (link.reverificationTaskKey || '').trim().toUpperCase() === cleanUpperKey
+  );
+}
+
+export interface NormalizedAuditLogPage {
+  entries: AuditLogEntry[];
+  /** True when the backend scan cap stopped the listing before reaching the oldest entry. */
+  scanCapped: boolean;
+}
+
+/**
+ * Normalizes a `getAuditLog` resolver response. The backend is gaining an optional
+ * `{ entries, scanCapped }` envelope alongside the legacy plain `AuditLogEntry[]` shape,
+ * so both are accepted and the explicit cap flag is surfaced instead of inferring
+ * completeness from page size.
+ */
+export function normalizeAuditLogResponse(raw: unknown): NormalizedAuditLogPage {
+  if (Array.isArray(raw)) {
+    return { entries: raw, scanCapped: false };
+  }
+  if (isPlainRecord(raw) && Array.isArray(raw.entries)) {
+    return { entries: raw.entries as AuditLogEntry[], scanCapped: raw.scanCapped === true };
+  }
+  return { entries: [], scanCapped: false };
 }

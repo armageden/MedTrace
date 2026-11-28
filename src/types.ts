@@ -88,6 +88,11 @@ export interface TraceLink {
   violations: string[];
   graphMetadata?: GraphMetadata;
   reverificationTaskKey?: string;
+  /** Optional tamper-evident HMAC integrity MAC over the canonicalized link payload. */
+  integrity?: {
+    alg: 'HMAC-SHA256';
+    mac: string;
+  };
 }
 
 export interface ComplianceSummary {
@@ -159,6 +164,9 @@ export type AuditAuthMethod =
   | 'JIRA_EVENT_TRIGGER'
   | 'SYSTEM_INIT';
 
+// NOTE: `action` / `authMethod` intentionally remain `AuditActionType | string` / `AuditAuthMethod | string`:
+// every src/ writer uses literal values, but src/audit-log.ts's public `append` param still admits
+// dynamic strings and is outside this file's ownership, so the entry contract stays open.
 export interface AuditLogEntry {
   seq: number;
   timestamp: string;
@@ -170,6 +178,25 @@ export interface AuditLogEntry {
   entryHash: string;
   authMethod: AuditAuthMethod | string;
 }
+
+/** Chain-integrity snapshot for a bounded audit scan (optional on getAuditLog responses). */
+export interface AuditChainIntegrityStatus {
+  valid: boolean;
+  verifiedThroughSeq: number;
+  brokenAtSeq?: number | null;
+}
+
+/**
+ * Optional metadata riding on getAuditLog page responses: `scanCapped` reports whether the
+ * bounded ledger scan stopped at its page/entry cap, and `chainIntegrity` summarizes hash-chain
+ * verification through the scanned window (null when verification could not be performed).
+ */
+export interface AuditLogPageMetadata {
+  scanCapped?: boolean;
+  chainIntegrity?: AuditChainIntegrityStatus | null;
+}
+
+export type AuditLogPageResult = AuditLogEntry[] & AuditLogPageMetadata;
 
 export interface VerifyAuditChainOptions {
   fromSeq?: number;
@@ -188,6 +215,7 @@ export interface AuditChainVerification {
   nextFromSeq?: number;
   truncated?: boolean;
   windowEntryCount?: number;
+  scanCapped?: boolean;
 }
 
 export type AuditChainVerificationResult = AuditChainVerification;
@@ -395,8 +423,8 @@ export interface MedTraceResolverMap {
     response: BlastRadiusReport;
   };
   getAuditLog: {
-    payload: { limit?: number; beforeSeq?: number } | undefined;
-    response: AuditLogEntry[];
+    payload: { limit?: number; beforeSeq?: number; projectKey?: string } | undefined;
+    response: AuditLogPageResult;
   };
   verifyAuditChain: {
     payload: VerifyAuditChainOptions | undefined;

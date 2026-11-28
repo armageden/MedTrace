@@ -2,7 +2,7 @@ import api, { route } from '@forge/api';
 import { AuditLogService } from './audit-log';
 import { ComplianceEngine } from './compliance-engine';
 import { isHttpOk, JIRA_ISSUE_KEY_RE, JIRA_PROJECT_KEY_RE, safeParseJson } from './crypto-utils';
-import { hasConfluenceEditorPermission } from './rbac';
+import { extractConfluenceNextCursor, hasConfluenceEditorPermission } from './rbac';
 import { isForgeRuntime } from './runtime';
 import {
   AuthorizedUserIdentity,
@@ -120,20 +120,46 @@ async function resolveConfluenceSignerIdentity(ctx: UserIdentityResolverContext)
     throw new Error('Forbidden: Signatory accountId does not match authenticated Confluence session user.');
   }
 
-  const spacesResp = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces?type=global&limit=25`);
-  if (spacesResp.status !== 200) {
-    throw new Error(`Forbidden: Unable to inspect Confluence global space permissions (HTTP ${spacesResp.status}).`);
+  // Cursor-paginate global spaces (bounded scan) instead of a single limit=25 page so signatories
+  // whose editable spaces appear on later pages still pass identity resolution.
+  const MAX_GLOBAL_SPACE_SCAN = 100;
+  const globalSpaces: Array<{ id?: string; key?: string; type?: string }> = [];
+  let spacesCursor: string | undefined;
+  for (let page = 0; page < MAX_GLOBAL_SPACE_SCAN; page++) {
+    const spacesResp = await api
+      .asUser()
+      .requestConfluence(
+        spacesCursor
+          ? route`/wiki/api/v2/spaces?type=global&limit=25&cursor=${spacesCursor}`
+          : route`/wiki/api/v2/spaces?type=global&limit=25`
+      );
+    if (spacesResp.status !== 200) {
+      if (page === 0) {
+        throw new Error(
+          `Forbidden: Unable to inspect Confluence global space permissions (HTTP ${spacesResp.status}).`
+        );
+      }
+      break;
+    }
+    const spacesJson =
+      (await safeParseJson<{
+        results?: Array<{ id?: string; key?: string; type?: string }>;
+        _links?: { next?: string };
+      }>(spacesResp)) ?? {};
+    globalSpaces.push(...(spacesJson?.results || []));
+    const nextCursor = extractConfluenceNextCursor(spacesJson?._links?.next);
+    if (!nextCursor || globalSpaces.length >= MAX_GLOBAL_SPACE_SCAN) {
+      break;
+    }
+    spacesCursor = nextCursor;
   }
-  const spacesJson = (await safeParseJson<{
-    results?: Array<{ id?: string; key?: string; type?: string }>;
-  }>(spacesResp)) ?? {};
-  const globalSpaces = (spacesJson?.results || []).filter(
+  const candidateSpaces = globalSpaces.filter(
     (s) => s?.id && (!s.type || s.type.toLowerCase() === 'global') && (!ctx.spaceKey || s.key === ctx.spaceKey)
   );
 
   let authorizedEditor = false;
   let authorizedAdmin = false;
-  for (const space of globalSpaces) {
+  for (const space of candidateSpaces) {
     const opsResp = await api
       .asUser()
       .requestConfluence(route`/wiki/api/v2/spaces/${space.id!}/operations`);
@@ -486,8 +512,15 @@ export function redactStringWithRestrictedLink(text: string, link: TraceLink): s
     if (out.includes(origTitle)) {
       out = out.split(origTitle).join(placeholder);
     }
+    // Only substitute the short code when it is a real spec token (e.g. "SRS-201"); bare prefixes
+    // like "SRS" must never be replaced globally or unrelated tokens such as "SRS-201" get mangled.
     const shortCode = origTitle.split(':')[0].trim();
-    if (shortCode && out.includes(shortCode)) {
+    if (
+      shortCode &&
+      shortCode !== origTitle &&
+      /^[A-Z]{2,12}-\d+$/i.test(shortCode) &&
+      out.includes(shortCode)
+    ) {
       out = out.split(shortCode).join(placeholder);
     }
   }

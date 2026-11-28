@@ -308,10 +308,14 @@ describe('FE-06: FdaExportModal CSV injection neutralization, audit evidence, an
       entryHash: `hash-${seq}`,
       authMethod: 'FORGE_USER_SESSION',
     });
+    const getAuditLogPayloads: Array<Record<string, unknown> | undefined> = [];
 
-    mockedInvokeResolver.mockImplementation(async (key) => {
+    mockedInvokeResolver.mockImplementation(async (key, payload) => {
       if (key === 'verifyAuditChain') return verification;
-      if (key === 'getAuditLog') return [makeEntry(1), makeEntry(2)];
+      if (key === 'getAuditLog') {
+        getAuditLogPayloads.push(payload as Record<string, unknown> | undefined);
+        return [makeEntry(1), makeEntry(2)];
+      }
       throw new Error(`Unexpected resolver ${key}`);
     });
 
@@ -322,6 +326,11 @@ describe('FE-06: FdaExportModal CSV injection neutralization, audit evidence, an
 
     await waitFor(() => {
       expect(screen.getByText(/HASH CHAIN VERIFIED/i)).toBeInTheDocument();
+      // The LIVE project surface forwards its projectKey for server-side audit filtering.
+      expect(getAuditLogPayloads[getAuditLogPayloads.length - 1]).toMatchObject({
+        limit: 200,
+        projectKey: 'MED',
+      });
     });
     expect(screen.queryByText(/Export includes the most recent/i)).not.toBeInTheDocument();
 
@@ -335,12 +344,52 @@ describe('FE-06: FdaExportModal CSV injection neutralization, audit evidence, an
     rerender(<FdaExportModal summary={summary} projectKey="MED" isOpen={false} onClose={() => {}} />);
     rerender(<FdaExportModal summary={summary} projectKey="MED" isOpen={true} onClose={() => {}} />);
 
+    // The explicit scanCapped field replaced the "full 200-entry page" heuristic: a full
+    // project page without the cap flag is complete, so no truncation warning may appear.
     await waitFor(() => {
       expect(
-        screen.getByText(/Export includes the most recent 200 project-scoped audit entries/i)
+        screen.getByText(/Export includes 200 audit entries scoped to project MED/i)
       ).toBeInTheDocument();
     });
-    expect(screen.getByText(/global hash chain holds 500 total entries/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Export includes the most recent/i)).not.toBeInTheDocument();
+  });
+
+  it('shows the honest scanCapped notice when the audit listing reports a scan cap', async () => {
+    const verification: AuditChainVerification = {
+      valid: true,
+      totalEntries: 500,
+      headHash: 'headhash9999999999aabbcc',
+    };
+    const makeEntry = (seq: number): AuditLogEntry => ({
+      seq,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      actorAccountId: 'acc-1',
+      action: 'SYNC_LIVE',
+      targetKey: `MED-${seq}`,
+      details: { projectKey: 'MED' },
+      prevHash: 'GENESIS',
+      entryHash: `hash-${seq}`,
+      authMethod: 'FORGE_USER_SESSION',
+    });
+
+    // Backend scan-cap envelope: explicit flag, only the newest page was scanned.
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'verifyAuditChain') return verification;
+      if (key === 'getAuditLog') {
+        return {
+          entries: [makeEntry(500), makeEntry(499)],
+          scanCapped: true,
+        };
+      }
+      throw new Error(`Unexpected resolver ${key}`);
+    });
+
+    const summary = makeSummary({ datasetMode: 'LIVE', projectName: 'MED' });
+    render(<FdaExportModal summary={summary} projectKey="MED" onClose={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Listing capped — older entries exist/i)).toBeInTheDocument();
+    });
   });
 
   it('disables downloads while audit verification loads, retries on error, and exports empty-trace CSV summary', async () => {
@@ -365,6 +414,8 @@ describe('FE-06: FdaExportModal CSV injection neutralization, audit evidence, an
 
     expect(screen.getByRole('button', { name: /Download JSON/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /Download CSV/i })).toBeDisabled();
+    // Print / Save PDF must be disabled during audit load too (item parity with JSON/CSV).
+    expect(screen.getByRole('button', { name: /Print \/ Save PDF/i })).toBeDisabled();
 
     resolveVerify({
       valid: true,

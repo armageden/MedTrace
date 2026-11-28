@@ -3,6 +3,7 @@ import { kvs } from '@forge/kvs';
 import { AuditLogService } from './audit-log';
 import { ComplianceEngine } from './compliance-engine';
 import {
+  canonicalJsonStringify,
   isKvsConflictError,
   JIRA_ISSUE_KEY_RE,
   measureJsonBytes,
@@ -13,7 +14,6 @@ import {
 } from './crypto-utils';
 import { isForgeRuntime } from './runtime';
 import {
-  extractAllJiraProjectKeysFromLink,
   extractPrimaryJiraProjectKeyFromLink,
   getActiveUserIdentityResolver,
   getPart11SigningSecret,
@@ -22,6 +22,7 @@ import {
 } from './seeder-identity';
 import {
   BATCH_CHUNK_SIZE,
+  attachTraceLinkIntegrity,
   batchDeleteBestEffort,
   batchGetStrict,
   batchSetStrict,
@@ -29,12 +30,14 @@ import {
   buildSafeKvsKey,
   buildSignedBaselineRecord,
   cloneJsonValue,
+  enforceTraceLinkIntegrity,
   getBaselineKeyCandidates,
   LINK_KEY_PREFIX,
   MAX_AUDIT_DETAILS_BYTES,
   MAX_TRANSACT_BYTES,
   resolveTraceLinkByHazard,
   SIGNED_SPEC_PREFIX,
+  stripTraceLinkIntegrity,
   SUITE_META_KEY,
   VLOCK_PREFIX,
 } from './seeder-storage';
@@ -85,6 +88,16 @@ export interface LiveSuiteBackupSnapshot {
   previousTraceLinkCount: number;
   truncated: boolean;
   summary: ComplianceSummary;
+}
+
+/**
+ * Caller-context guard for restoring a persisted LIVE suite backup snapshot.
+ * `authorizedSiteAdmin` must be set by an index.ts resolver that has already verified
+ * Jira site administrator (`ADMINISTER`) permission via `assertJiraSiteAdminPermissions`.
+ */
+export interface RestoreLiveBackupOptions {
+  authorizedSiteAdmin?: boolean;
+  authMethod?: AuditAuthMethod;
 }
 
 /**
@@ -232,6 +245,80 @@ export class SeederService {
   }
 
   /**
+   * Site-admin-only recovery flow: restores the latest pre-overwrite LIVE suite backup snapshot
+   * as a new suite version. The index.ts resolver must verify Jira site administrator
+   * (`ADMINISTER`) permission via `assertJiraSiteAdminPermissions` before setting
+   * `options.authorizedSiteAdmin = true`. Refuses truncated backups (their trace links were
+   * dropped for size and are not recoverable) and DEMO-mode targets, then commits the restored
+   * snapshot through the standard save path with a `SYNC_LIVE` audit entry carrying
+   * `restoreFromBackup: true` (the audit service has no dedicated restore action).
+   */
+  static async restoreLiveBackup(
+    actorAccountId: string,
+    options?: RestoreLiveBackupOptions
+  ): Promise<ComplianceSummary> {
+    const actor = (actorAccountId || '').trim();
+    if (!actor) {
+      throw new Error('Authenticated actorAccountId is required to restore a LIVE compliance suite backup.');
+    }
+    if (options?.authorizedSiteAdmin !== true) {
+      throw new Error(
+        'Forbidden: Restoring a LIVE compliance suite backup requires Jira site administrator (ADMINISTER) authorization.'
+      );
+    }
+
+    const backup = await this.getLastLiveBackup();
+    if (!backup) {
+      throw new Error('No LIVE compliance suite backup snapshot found; nothing to restore.');
+    }
+    if (backup.truncated) {
+      throw new Error('backup truncated; trace links not recoverable — restore refused (no partial state written).');
+    }
+
+    const { summary: current, version } = await this.getSuiteWithVersion();
+    if (current.datasetMode === 'DEMO') {
+      throw new Error(
+        'Refusing to restore a LIVE compliance suite backup over an active DEMO suite; re-seed LIVE data or delete the DEMO suite first.'
+      );
+    }
+
+    const backupSummary = backup.summary;
+    const restored = ComplianceEngine.generateComplianceReport(
+      cloneJsonValue(backupSummary.traceLinks),
+      'LIVE',
+      backupSummary.projectName,
+      {
+        initialized: backupSummary.initialized ?? backupSummary.traceLinks.length > 0,
+        lastSyncedAt: backupSummary.lastSyncedAt,
+        syncIncomplete: backupSummary.syncIncomplete,
+        incompleteProjectKeys: backupSummary.incompleteProjectKeys,
+      }
+    );
+
+    return await this.commitSuiteMutation({
+      summary: restored,
+      expectedVersion: version,
+      previousSuite: current,
+      auditEntry: {
+        actorAccountId: actor,
+        // The audit service's allowed-action list has no dedicated restore action; SYNC_LIVE is
+        // the closest honest existing LIVE suite-state mutation, with restoreFromBackup: true
+        // making the recovery flow explicit in the chain.
+        action: 'SYNC_LIVE',
+        targetKey: 'LIVE_BACKUP_RESTORE',
+        details: {
+          restoreFromBackup: true,
+          backedUpAt: backup.backedUpAt,
+          backedUpBy: backup.backedUpBy,
+          backupPreviousVersion: backup.previousVersion,
+          restoredTraceLinkCount: restored.traceLinks.length,
+        },
+        authMethod: options?.authMethod || 'FORGE_USER_SESSION',
+      },
+    });
+  }
+
+  /**
    * Preflight check to determine if Confluence Cloud is installed and accessible.
    */
   static async checkConfluenceAvailable(): Promise<boolean> {
@@ -366,6 +453,25 @@ export class SeederService {
   }
 
   /**
+   * Optional MEDTRACE_PART11_SECRET for shard-integrity MACs. Returns '' when unset so writes
+   * stay backward compatible (legacy envelope-free shards) instead of failing unrelated mutations.
+   */
+  private static getOptionalShardIntegritySecret(): string {
+    return (process.env.MEDTRACE_PART11_SECRET || '').trim();
+  }
+
+  /**
+   * Verifies the shard-integrity envelope of every freshly loaded link (when present and when a
+   * secret is configured); MAC mismatches are force-marked `SAFETY_VIOLATION` with a per-link
+   * violation note instead of crashing the load. Legacy envelope-free links load unchanged.
+   */
+  private static verifyLoadedLinkIntegrity(traceLinks: TraceLink[]): TraceLink[] {
+    const secret = this.getOptionalShardIntegritySecret();
+    if (!secret) return traceLinks;
+    return traceLinks.map((link) => enforceTraceLinkIntegrity(link, secret));
+  }
+
+  /**
    * Persists the compliance suite sharded across Forge KVS using `vlock` optimistic locking,
    * single-transaction commits when `<= 25` ops, and versioned chunked staging + metadata sharding + GC above 25 ops.
    */
@@ -406,11 +512,23 @@ export class SeederService {
 
     const nextVersion = currentVersion + 1;
     const vlockKey = buildSafeKvsKey(VLOCK_PREFIX, String(nextVersion));
+    // Scale the vlock TTL to the estimated write size: a sharded commit of a large suite spans
+    // many KVS batch round-trips, so a fixed 1-minute lock can expire mid-write and let a second
+    // writer race the staging phase. Chunks are estimated from the measured payload size
+    // (bytes-per-chunk = single-transaction byte ceiling) and the per-batch op ceiling.
+    const estimatedPayloadBytes =
+      measureJsonBytes(enrichedSummary.traceLinks) + measureJsonBytes(enrichedSummary.blockingReasons);
+    const estimatedChunks = Math.max(
+      1,
+      Math.ceil(enrichedSummary.traceLinks.length / BATCH_CHUNK_SIZE),
+      Math.ceil(estimatedPayloadBytes / MAX_TRANSACT_BYTES)
+    );
+    const vlockTtlSeconds = Math.ceil(Math.max(60_000, estimatedChunks * 10_000) / 1000);
     try {
       await kvs.set(
         vlockKey,
         { claimedAt: Date.now(), expectedVersion: currentVersion, nextVersion },
-        { keyPolicy: 'FAIL_IF_EXISTS', ttl: { value: 1, unit: 'MINUTES' } }
+        { keyPolicy: 'FAIL_IF_EXISTS', ttl: { value: vlockTtlSeconds, unit: 'SECONDS' } }
       );
     } catch (err) {
       if (isKvsConflictError(err)) {
@@ -448,12 +566,14 @@ export class SeederService {
         }
       }
 
+      const integritySecret = this.getOptionalShardIntegritySecret();
       const unversionedLinkItems = enrichedSummary.traceLinks.map((link) => ({
         key: buildSafeKvsKey(
           LINK_KEY_PREFIX,
           link.id || ComplianceEngine.buildTraceLinkId(link.hazard.key, link.spec.id, link.work?.key)
         ),
-        value: link,
+        // Attach a backward-compatible HMAC-SHA256 shard-integrity envelope (legacy reads skip it).
+        value: attachTraceLinkIntegrity(link, integritySecret),
       }));
       const { meta: smallMeta, metaShardItems: smallMetaShards } = buildMetaAndShardItems(
         enrichedSummary,
@@ -491,7 +611,7 @@ export class SeederService {
         previousSuite.traceLinks.length === oldLinkKeys.length
       ) {
         for (let i = 0; i < previousSuite.traceLinks.length; i++) {
-          const prevLink = previousSuite.traceLinks[i];
+          const prevLink = stripTraceLinkIntegrity(previousSuite.traceLinks[i]);
           const prevKey = oldLinkKeys[i];
           const prevLogicalId =
             prevLink.id ||
@@ -509,13 +629,13 @@ export class SeederService {
         const logicalId =
           link.id || ComplianceEngine.buildTraceLinkId(link.hazard.key, link.spec.id, link.work?.key);
         const prevEntry = prevLinkById.get(logicalId);
-        if (prevEntry && JSON.stringify(link) === prevEntry.serialized) {
+        if (prevEntry && JSON.stringify(stripTraceLinkIntegrity(link)) === prevEntry.serialized) {
           versionedLinkKeys.push(prevEntry.key);
           continue;
         }
         const key = buildSafeKvsKey(`${LINK_KEY_PREFIX}v${nextVersion}:`, logicalId);
         versionedLinkKeys.push(key);
-        versionedLinkItemsToWrite.push({ key, value: link });
+        versionedLinkItemsToWrite.push({ key, value: attachTraceLinkIntegrity(link, integritySecret) });
       }
 
       const { meta, metaShardItems } = buildMetaAndShardItems(
@@ -625,7 +745,7 @@ export class SeederService {
     }
 
     const linkMap = await batchGetStrict<TraceLink>(resolvedLinkKeys);
-    const traceLinks = resolvedLinkKeys.map((key) => linkMap.get(key)!);
+    const traceLinks = this.verifyLoadedLinkIntegrity(resolvedLinkKeys.map((key) => linkMap.get(key)!));
     const auditHead = await AuditLogService.getHead();
 
     return {
@@ -637,6 +757,10 @@ export class SeederService {
   /**
    * Executes save-before-audit suite persistence with pre-flight audit size validation and
    * compensating rollback of both the suite version and affected `SignedSpecBaseline` entries.
+   * Every audit entry is cryptographically bound to the committed suite state via a
+   * `suiteVersion` + SHA-256 `suiteContentHash` detail pair, and the compensating rollback is
+   * retried against the latest version on CAS conflicts; if the rollback still fails, a
+   * compensating `rollbackFailed` audit entry records the failed mutation honestly.
    */
   static async commitSuiteMutation(params: CommitSuiteMutationParams): Promise<ComplianceSummary> {
     if (measureJsonBytes(params.auditEntry.details) > MAX_AUDIT_DETAILS_BYTES) {
@@ -645,6 +769,9 @@ export class SeederService {
       );
     }
 
+    // Deep clone of the pre-mutation suite (saveComplianceSuite strips integrity envelopes
+    // per-link when diffing for shard reuse, and the compensating rollback restores the exact
+    // loaded state, envelopes included).
     const previousSuiteSnapshot = cloneJsonValue(
       params.previousSuite ?? (await this.getSuiteWithVersion()).summary
     );
@@ -654,6 +781,34 @@ export class SeederService {
     for (const shortKey of baselineKeys) {
       baselineSnapshots.set(shortKey, await this.readBaselineEntry(shortKey));
     }
+
+    // Audit mutation binding: the audit entry must provably identify the suite state it produced.
+    const committedSuiteVersion = params.expectedVersion + 1;
+    const suiteContentHash = sha256Hex(
+      canonicalJsonStringify({
+        suiteVersion: committedSuiteVersion,
+        datasetMode: params.summary.datasetMode ?? 'LIVE',
+        projectName: params.summary.projectName,
+        initialized: params.summary.initialized ?? true,
+        standards: params.summary.standards,
+        totalHazards: params.summary.totalHazards,
+        classCCount: params.summary.classCCount,
+        classBCount: params.summary.classBCount,
+        classACount: params.summary.classACount,
+        verifiedPercentage: params.summary.verifiedPercentage,
+        releaseBlocked: params.summary.releaseBlocked,
+        blockingReasons: params.summary.blockingReasons,
+        signatureDriftCount: params.summary.signatureDriftCount,
+        traceLinks: params.summary.traceLinks.map(stripTraceLinkIntegrity),
+      })
+    );
+    const baseAuditDetails: Record<string, unknown> = {
+      ...(params.auditEntry.details && typeof params.auditEntry.details === 'object'
+        ? params.auditEntry.details
+        : {}),
+      suiteVersion: committedSuiteVersion,
+      suiteContentHash,
+    };
 
     let suiteSaved = false;
     let baselinesTouched = false;
@@ -676,7 +831,10 @@ export class SeederService {
         }
       }
 
-      const appendedAudit = await AuditLogService.append(params.auditEntry);
+      const appendedAudit = await AuditLogService.append({
+        ...params.auditEntry,
+        details: baseAuditDetails,
+      });
       const finalSummary: ComplianceSummary = {
         ...savedSuite,
         auditEntryCount: appendedAudit.seq,
@@ -701,11 +859,52 @@ export class SeederService {
         }
       }
       if (suiteSaved) {
-        try {
-          const rollbackExpectedVersion = params.expectedVersion + 1;
-          await this.saveComplianceSuite(previousSuiteSnapshot, rollbackExpectedVersion);
-        } catch (rollbackErr) {
-          console.error('[MedTrace] Failed to roll back compliance suite after failed commit:', rollbackErr);
+        // Compensating rollback, retried against the latest suite version on CAS conflicts
+        // (a concurrent writer may have advanced the version between our failed commit and rollback).
+        const maxRollbackAttempts = 3;
+        let rollbackRestored = false;
+        let lastRollbackErr: unknown = undefined;
+        for (let attempt = 1; attempt <= maxRollbackAttempts; attempt++) {
+          try {
+            const latest = await this.getSuiteWithVersion();
+            await this.saveComplianceSuite(previousSuiteSnapshot, latest.version);
+            rollbackRestored = true;
+            break;
+          } catch (rollbackErr) {
+            lastRollbackErr = rollbackErr;
+            const msg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+            const isCasConflict =
+              isKvsConflictError(rollbackErr) ||
+              /concurrent modification|version lock|cas conflict|vlock/i.test(msg);
+            if (!isCasConflict || attempt >= maxRollbackAttempts) {
+              break;
+            }
+            console.warn(
+              `[MedTrace] Compensating rollback hit a concurrent suite update (attempt ${attempt}/${maxRollbackAttempts}); retrying against the latest version.`
+            );
+          }
+        }
+        if (!rollbackRestored) {
+          console.error('[MedTrace] Failed to roll back compliance suite after failed commit:', lastRollbackErr);
+          // Compensating audit entry: keep the hash chain honest about the failed mutation
+          // (suite was saved but could not be restored) using the same action with a rollbackFailed detail.
+          try {
+            await AuditLogService.append({
+              ...params.auditEntry,
+              details: {
+                ...baseAuditDetails,
+                rollbackFailed: true,
+                rollbackError: (
+                  lastRollbackErr instanceof Error ? lastRollbackErr.message : String(lastRollbackErr)
+                ).slice(0, 300),
+              },
+            });
+          } catch (compensatingAuditErr) {
+            console.error(
+              '[MedTrace] Failed to append compensating rollbackFailed audit entry:',
+              compensatingAuditErr
+            );
+          }
         }
       }
       throw err;
@@ -987,6 +1186,7 @@ export class SeederService {
     const committed = await this.commitSuiteMutation({
       summary,
       expectedVersion: existing.version,
+      previousSuite: existing.summary,
       auditEntry: {
         actorAccountId,
         action: 'SEED_DEMO',
@@ -1035,8 +1235,13 @@ export class SeederService {
       return suite;
     }
 
-    const filteredLinks = suite.traceLinks.filter((link) =>
-      extractAllJiraProjectKeysFromLink(link).includes(cleanProject)
+    // Aligned with `authorizeAndFilterLiveSuiteDetailed` (seeder-identity): only links whose
+    // PRIMARY Jira project matches the scope are included, so this UI filter can never disagree
+    // with the authorization path's primary-match rule. Secondary linked projects stay subject
+    // to the authz path's per-caller BROWSE_PROJECTS checks, which are applied downstream by
+    // `filterLiveSuiteForCaller` (this static filter has no caller context to check them here).
+    const filteredLinks = suite.traceLinks.filter(
+      (link) => extractPrimaryJiraProjectKeyFromLink(link) === cleanProject
     );
     const hasProjectIncompleteList =
       Array.isArray(suite.incompleteProjectKeys) && suite.incompleteProjectKeys.length > 0;
@@ -1130,7 +1335,7 @@ export class SeederService {
     let traceLinks: TraceLink[] = [];
     if (matchedKeys.length > 0) {
       const linkMap = await batchGetStrict<TraceLink>(matchedKeys);
-      traceLinks = matchedKeys.map((key) => linkMap.get(key)!);
+      traceLinks = this.verifyLoadedLinkIntegrity(matchedKeys.map((key) => linkMap.get(key)!));
     }
 
     const blockingReasons = await this.resolveBlockingReasonsFromMeta(meta);
@@ -1225,6 +1430,9 @@ export class SeederService {
     }
 
     const { summary: current, version } = await this.getSuiteWithVersion();
+    // Pristine pre-mutation snapshot: pass-through to commitSuiteMutation so it can reuse unchanged
+    // KVS link shards and roll back to exact pre-mutation state without re-reading all shards.
+    const previousSuiteSnapshot = cloneJsonValue(current);
     const idx = resolveTraceLinkByHazard(current.traceLinks, hazardKey, undefined, undefined, options?.linkId);
     if (idx < 0) {
       throw new Error(`Hazard ${hazardKey} not found in the active compliance suite.`);
@@ -1288,6 +1496,7 @@ export class SeederService {
     return await this.commitSuiteMutation({
       summary: updated,
       expectedVersion: version,
+      previousSuite: previousSuiteSnapshot,
       auditEntry: {
         actorAccountId,
         action: 'BIND_ISSUE',
@@ -1316,6 +1525,8 @@ export class SeederService {
     }
 
     const { summary: current, version } = await this.getSuiteWithVersion();
+    // Pristine pre-mutation snapshot for shard-reuse diffing and exact compensating rollback.
+    const previousSuiteSnapshot = cloneJsonValue(current);
     const cleanLinkId = params.linkId?.trim();
     const cleanHazard = params.hazardKey?.trim().toLowerCase();
     const cleanTest = params.testKey?.trim().toLowerCase();
@@ -1425,6 +1636,7 @@ export class SeederService {
     return await this.commitSuiteMutation({
       summary: updated,
       expectedVersion: version,
+      previousSuite: previousSuiteSnapshot,
       auditEntry: {
         actorAccountId: params.actorAccountId,
         action: 'RECORD_TEST_RESULT',
@@ -1448,6 +1660,8 @@ export class SeederService {
    * Executes a 21 CFR Part 11 electronic signature sign-off on a specification artifact.
    * Enforces `MEDTRACE_PART11_SECRET`, explicit signer confirmation + exact attestation phrase,
    * server-side identity binding via `UserIdentityResolver`, HMAC-SHA256 sealing, and rollback-safe commits.
+   * Retries up to 3 attempts on CAS/version-lock conflicts (concurrent judges); every failed attempt
+   * is rolled back by `commitSuiteMutation` and each retry re-signs against the latest suite version.
    */
   static async signOffPart11(params: SignOffPart11Params): Promise<ComplianceSummary> {
     const part11Secret = getPart11SigningSecret();
@@ -1476,7 +1690,47 @@ export class SeederService {
       throw new Error('21 CFR Part 11 §11.50 Violation: A non-empty signature meaning (>= 5 chars) is required.');
     }
 
+    const maxCommitRetries = 3;
+    let committed: ComplianceSummary | undefined;
+
+    for (let attempt = 1; attempt <= maxCommitRetries; attempt++) {
+      try {
+        committed = await this.attemptPart11SignOff(params, actorId, meaning, part11Secret);
+        break;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isCasConflict =
+          isKvsConflictError(err) || /concurrent modification|version lock|cas conflict|vlock/i.test(msg);
+        if (!isCasConflict || attempt >= maxCommitRetries) {
+          throw err;
+        }
+        console.warn(
+          `[MedTrace] signOffPart11 detected a concurrent suite update (attempt ${attempt}/${maxCommitRetries}); retrying against the latest version.`
+        );
+      }
+    }
+
+    if (!committed) {
+      throw new Error('Failed to persist 21 CFR Part 11 sign-off due to concurrent suite updates.');
+    }
+    return committed;
+  }
+
+  /**
+   * Executes a single Part 11 sign-off attempt against the current suite version: re-reads the suite,
+   * re-computes the signature seal against the freshest signed baseline, applies the mutation, and
+   * commits via `commitSuiteMutation` (which rolls back baselines and the suite version on failure,
+   * leaving no partial state behind).
+   */
+  private static async attemptPart11SignOff(
+    params: SignOffPart11Params,
+    actorId: string,
+    meaning: string,
+    part11Secret: string
+  ): Promise<ComplianceSummary> {
     const { summary: current, version } = await this.getSuiteWithVersion();
+    // Pristine pre-mutation snapshot for shard-reuse diffing and exact compensating rollback.
+    const previousSuiteSnapshot = cloneJsonValue(current);
     const idx = resolveTraceLinkByHazard(
       current.traceLinks,
       params.hazardKey,
@@ -1629,6 +1883,7 @@ export class SeederService {
     return await this.commitSuiteMutation({
       summary: updated,
       expectedVersion: version,
+      previousSuite: previousSuiteSnapshot,
       baselineUpdates: [{ action: 'SET', baseline: baselineRecord }],
       auditEntry: {
         actorAccountId: signedByAccountId,
@@ -1970,6 +2225,8 @@ export class SeederService {
       linkIndex: number,
       expectedVersion: number
     ): Promise<ComplianceSummary> => {
+      // Pristine pre-mutation snapshot for shard-reuse diffing and exact compensating rollback.
+      const previousSuiteSnapshot = cloneJsonValue(suiteToUpdate);
       const link = suiteToUpdate.traceLinks[linkIndex];
       link.reverificationTaskKey = createdIssueKey;
       const evaluated = ComplianceEngine.reEvaluateLink(link, suiteToUpdate.datasetMode ?? 'LIVE', {
@@ -1992,6 +2249,7 @@ export class SeederService {
       return this.commitSuiteMutation({
         summary: updated,
         expectedVersion,
+        previousSuite: previousSuiteSnapshot,
         auditEntry: {
           actorAccountId: actor,
           action: 'CREATE_REVERIFICATION_TASK',
@@ -2082,6 +2340,8 @@ export class SeederService {
     }
 
     const { summary: current, version } = await this.getSuiteWithVersion();
+    // Pristine pre-mutation snapshot for shard-reuse diffing and exact compensating rollback.
+    const previousSuiteSnapshot = cloneJsonValue(current);
     const idx = resolveTraceLinkByHazard(current.traceLinks, cleanHazardKey);
     if (idx < 0) {
       throw new Error(`Hazard ${cleanHazardKey} not found in the active compliance suite — nothing was remediated.`);
@@ -2168,6 +2428,7 @@ export class SeederService {
     return await this.commitSuiteMutation({
       summary: updatedSummary,
       expectedVersion: version,
+      previousSuite: previousSuiteSnapshot,
       auditEntry: {
         actorAccountId: actor,
         action: 'DEMO_SIMULATION',

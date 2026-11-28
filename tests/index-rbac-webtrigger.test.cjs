@@ -952,7 +952,8 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
         assert.strictEqual(globalRes.evaluatedIssueKey, undefined);
         assert.strictEqual(globalRes.result, false);
 
-        // Default inside issuePanel binds to extension.issue.key 'MED-999'
+        // Default inside issuePanel binds to extension.issue.key 'MED-999'. The release gate now
+        // refuses to evaluate against DEMO data (fail-closed), so the outcome is the DEMO block.
         const issueRes = await resolverHandler(
           {
             call: { functionKey: 'simulateTransition', payload: {} },
@@ -967,7 +968,9 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
           { principal: { accountId: 'jira-user' } }
         );
         assert.strictEqual(issueRes.evaluatedIssueKey, 'MED-999');
-        assert.strictEqual(issueRes.result, true);
+        assert.strictEqual(issueRes.result, false);
+        assert.match(issueRes.errorMessage || '', /DEMO data/);
+        assert.match(issueRes.errorMessage || '', /switch the compliance suite to LIVE/);
 
         // GlobalPage with omitted issueKey does NOT fall back to 'MED-42'
         const noKeyRes = await resolverHandler(
@@ -1435,6 +1438,50 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
     }
   });
 
+  test.it('webtrigger returns 400 for a missing nonce and sets prDiffTruncated when the PR diff exceeds the scan cap', async () => {
+    const secret = process.env.MEDTRACE_MCP_SECRET;
+
+    // Missing nonce: client contract error -> 400 Bad Request (not replay 409, not 401).
+    const ts = Date.now().toString();
+    const body = JSON.stringify({ action: 'status' });
+    const sig = crypto.createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex');
+    const missingNonceResp = await mcpWebtriggerHandler({
+      method: 'POST',
+      headers: {
+        'x-medtrace-timestamp': ts,
+        'x-medtrace-signature': `sha256=${sig}`,
+      },
+      body,
+    });
+    assert.strictEqual(missingNonceResp.statusCode, 400);
+    assert.match(missingNonceResp.body, /Missing x-medtrace-nonce/);
+
+    // PR diff above MAX_WEBTRIGGER_PR_DIFF_CHARS (100k chars) is truncated and flagged.
+    const bigDiff = 'diff --git a/pump.c b/pump.c\n' + '+// no-op bolus clamp change\n'.repeat(5000);
+    const bigBody = JSON.stringify({ action: 'verify', prDiff: bigDiff });
+    const bigResp = await mcpWebtriggerHandler({
+      method: 'POST',
+      headers: signWebtriggerHeaders(secret, bigBody, 'n-bigdiff-' + crypto.randomUUID()),
+      body: bigBody,
+    });
+    assert.strictEqual(bigResp.statusCode, 200);
+    const bigParsed = JSON.parse(bigResp.body);
+    assert.strictEqual(bigParsed.prDiffTruncated, true);
+
+    // Diffs within the cap leave the flag unset.
+    const smallBody = JSON.stringify({
+      action: 'verify',
+      prDiff: 'diff --git a/pump.c b/pump.c\n+ clamp',
+    });
+    const smallResp = await mcpWebtriggerHandler({
+      method: 'POST',
+      headers: signWebtriggerHeaders(secret, smallBody, 'n-smalldiff-' + crypto.randomUUID()),
+      body: smallBody,
+    });
+    assert.strictEqual(smallResp.statusCode, 200);
+    assert.strictEqual(JSON.parse(smallResp.body).prDiffTruncated, undefined);
+  });
+
   test.it('mcpWebtriggerHandler enforces 400 validation, LIVE 403 guards, DEMO 404, verify-release-gate requireLiveMode, and sanitized 500', async () => {
     const secret = process.env.MEDTRACE_MCP_SECRET;
 
@@ -1624,9 +1671,315 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
     }
   });
 
-  // =========================================================================
-  // 6. Cross-Project LIVE Read Isolation, Target-Issue IDOR & Confluence-Only Sync RBAC
-  // =========================================================================
+  test.it('verify-release-gate collapses not-found, unsynced-safety, and untracked no-verdict outcomes into one generic fail-closed block (existence oracle neutralized)', async () => {
+    const secret = process.env.MEDTRACE_MCP_SECRET;
+
+    // Initialized LIVE suite with one verified MED-1 link; every other key is unmatched.
+    const liveSuite = {
+      projectName: 'Live Clinical',
+      datasetMode: 'LIVE',
+      initialized: true,
+      standards: ['IEC 62304'],
+      totalHazards: 1,
+      classCCount: 1,
+      classBCount: 0,
+      classACount: 0,
+      verifiedPercentage: 100,
+      releaseBlocked: false,
+      blockingReasons: [],
+      signatureDriftCount: 0,
+      lastAuditTimestamp: new Date().toISOString(),
+      traceLinks: [
+        {
+          ...buildMinimalTraceLink({
+            id: 'live-1',
+            hazardKey: 'HAZ-101',
+            workKey: 'MED-1',
+            testStatus: 'PASSED',
+            evidenceUrl: 'https://ci.medtrace.internal/1',
+          }),
+          complianceState: 'VERIFIED',
+          violations: [],
+        },
+      ],
+    };
+
+    await withForgeMocks(
+      {
+        requestJira: async (routeObj) => {
+          const r = routeToString(routeObj);
+          if (r.startsWith('/rest/api/3/issue/')) {
+            if (r.includes('GHOST-1')) {
+              return makeHttpResponse(404, {});
+            }
+            if (r.includes('SAFE-2')) {
+              return makeHttpResponse(200, {
+                key: 'SAFE-2',
+                fields: { labels: ['class-c', 'iec-62304'], issuetype: { name: 'Story' } },
+              });
+            }
+            return makeHttpResponse(200, {
+              key: 'DOCS-3',
+              fields: { labels: ['chore'], issuetype: { name: 'Task' } },
+            });
+          }
+          return makeHttpResponse(200, {});
+        },
+      },
+      async () => {
+        await SeederService.saveComplianceSuite(liveSuite, 0);
+        const callGate = async (issueKey, nonce) => {
+          const body = JSON.stringify({ action: 'verify-release-gate', issueKey });
+          const resp = await mcpWebtriggerHandler({
+            method: 'POST',
+            headers: signWebtriggerHeaders(secret, body, nonce),
+            body,
+          });
+          return { statusCode: resp.statusCode, parsed: JSON.parse(resp.body) };
+        };
+
+        const ghost = await callGate('GHOST-1', 'n-oracle-ghost'); // Jira 404: does not exist
+        const safety = await callGate('SAFE-2', 'n-oracle-safe'); // exists, safety-tagged, unsynced
+        const everyday = await callGate('DOCS-3', 'n-oracle-docs'); // exists, untracked everyday
+
+        for (const [label, r] of [
+          ['ghost', ghost],
+          ['safety', safety],
+          ['everyday', everyday],
+        ]) {
+          assert.strictEqual(r.statusCode, 403, `${label} outcome must stay fail-closed`);
+          assert.strictEqual(r.parsed.result, false, `${label} outcome must be blocked`);
+          assert.match(r.parsed.errorMessage, /not synced in the active compliance suite/);
+          assert.doesNotMatch(r.parsed.errorMessage, /404|was not found/i);
+        }
+        // All three no-verdict outcomes share ONE generic message template (only the caller-supplied
+        // key differs, which the caller already knows): existence cannot be inferred.
+        const normalizeKey = (msg) =>
+          String(msg).replaceAll('GHOST-1', 'KEY').replaceAll('SAFE-2', 'KEY').replaceAll('DOCS-3', 'KEY');
+        assert.strictEqual(normalizeKey(ghost.parsed.errorMessage), normalizeKey(safety.parsed.errorMessage));
+        assert.strictEqual(normalizeKey(ghost.parsed.errorMessage), normalizeKey(everyday.parsed.errorMessage));
+
+        // A matched, verified issue keeps its real (approving) outcome.
+        const matched = await callGate('MED-1', 'n-oracle-matched');
+        assert.strictEqual(matched.statusCode, 200);
+        assert.strictEqual(matched.parsed.result, true);
+        assert.strictEqual(matched.parsed.errorMessage, undefined);
+      }
+    );
+  });
+
+  test.it('webtrigger get-hazard-lineage strips signer identity while keeping validity, timestamps, and seal metadata', async () => {
+    const secret = process.env.MEDTRACE_MCP_SECRET;
+    const { ComplianceEngine } = require('../dist/compliance-engine');
+
+    const sha = crypto.createHash('sha256').update('signer-strip-spec').digest('hex');
+    const signedAt = '2026-11-20T00:00:00.000Z';
+    const seal = ComplianceEngine.computePart11Seal(
+      {
+        hazardKey: 'HAZ-STRIP-1',
+        specId: 'srs-strip-1',
+        artifactSha256: sha,
+        signedByAccountId: 'acc-signer-1',
+        signedBy: 'Dr. Human Signer',
+        role: 'Clinical Safety Authority',
+        meaning: 'Safety spec approved',
+        signedAt,
+        authMethod: 'PART11_ATTESTATION',
+      },
+      process.env.MEDTRACE_PART11_SECRET
+    );
+    const richSignature = {
+      id: 'sig-strip-1',
+      signedBy: 'Dr. Human Signer',
+      signedByAccountId: 'acc-signer-1',
+      signedAt,
+      role: 'Clinical Safety Authority',
+      meaning: 'Safety spec approved',
+      artifactSha256: sha,
+      isValid: true,
+      authMethod: 'PART11_ATTESTATION',
+      signatureAlgorithm: 'HMAC-SHA256-SEAL-V1',
+      signatureSeal: seal,
+      sealKeyId: 'env:MEDTRACE_PART11_SECRET',
+    };
+    const baseLink = ComplianceEngine.evaluateTraceLink(
+      {
+        id: 'haz-strip-1',
+        key: 'HAZ-STRIP-1',
+        title: 'Signer Strip Hazard',
+        riskClass: 'CLASS_C',
+        severity: 'CRITICAL',
+        probability: 'REMOTE',
+        mitigationRequirementId: 'srs-strip-1',
+        status: 'MITIGATED',
+      },
+      {
+        id: 'srs-strip-1',
+        pageId: '991001',
+        title: 'SRS-STRIP-1: Signer Strip Spec',
+        version: 1,
+        sha256Hash: sha,
+        lastSignedHash: sha,
+        isSignatureInvalidated: false,
+        contentSnippet: 'Signer strip spec body',
+        lastUpdated: signedAt,
+      },
+      { id: 'med-strip-1', key: 'MED-STRIP-1', title: 'Signer Strip Work', status: 'Done', assignee: 'Alex Rivera' },
+      {
+        id: 'test-strip-1',
+        testKey: 'TEST-STRIP-1',
+        title: 'Signer Strip Test',
+        testType: 'Unit Test',
+        status: 'PASSED',
+        evidenceUrl: 'https://ci.medtrace.internal/strip-1',
+        executionDate: signedAt,
+      },
+      richSignature,
+      undefined,
+      {
+        linkId: 'link-strip-1',
+        part11Secret: process.env.MEDTRACE_PART11_SECRET,
+        requireCryptographicSeal: true,
+        requireTestEvidence: true,
+      }
+    );
+    assert.strictEqual(baseLink.complianceState, 'VERIFIED');
+    await SeederService.saveComplianceSuite(
+      ComplianceEngine.generateComplianceReport([baseLink], 'LIVE', 'Signer Strip Suite', { initialized: true }),
+      0
+    );
+
+    const body = JSON.stringify({ action: 'get-hazard-lineage', issueKey: 'MED-STRIP-1' });
+    const resp = await mcpWebtriggerHandler({
+      method: 'POST',
+      headers: signWebtriggerHeaders(secret, body, 'n-signer-strip-1'),
+      body,
+    });
+    assert.strictEqual(resp.statusCode, 200);
+    const result = JSON.parse(resp.body);
+    assert.strictEqual(result.found, true);
+    assert.strictEqual(result.work.key, 'MED-STRIP-1');
+
+    // Human-identifying signer fields are stripped from every signature occurrence.
+    for (const sig of [result.signature, result.traceLink.signature]) {
+      assert.strictEqual(sig.signedBy, undefined);
+      assert.strictEqual(sig.signedByAccountId, undefined);
+    }
+
+    // Validity, timestamps, and seal metadata needed by MCP tool consumers are preserved.
+    for (const sig of [result.signature, result.traceLink.signature]) {
+      assert.strictEqual(sig.isValid, true);
+      assert.strictEqual(sig.signedAt, signedAt);
+      assert.strictEqual(sig.signatureSeal, seal);
+      assert.strictEqual(sig.signatureAlgorithm, 'HMAC-SHA256-SEAL-V1');
+      assert.strictEqual(sig.sealKeyId, 'env:MEDTRACE_PART11_SECRET');
+      assert.strictEqual(sig.artifactSha256, sha);
+      assert.strictEqual(sig.meaning, 'Safety spec approved');
+    }
+    assert.strictEqual(result.part11Valid, true);
+    assert.strictEqual(result.complianceState, 'VERIFIED');
+  });
+
+  test.it('getAuditLog AND-merges chainIntegrity across scanned windows: a newer broken window is never masked by an older valid one', async () => {
+    const { AuditLogService } = require('../dist/audit-log.js');
+    const { mergeChainIntegrityWindows } = require('../dist/index.js');
+
+    await withForgeMocks(
+      {
+        requestJira: async (routeObj) => {
+          const r = routeToString(routeObj);
+          if (r.includes('/rest/api/3/myself')) {
+            return makeHttpResponse(200, { accountId: 'reader-med', active: true });
+          }
+          if (r.includes('/rest/api/3/mypermissions')) {
+            return makeHttpResponse(200, {
+              permissions: { BROWSE_PROJECTS: { havePermission: true } },
+            });
+          }
+          return makeHttpResponse(200, {});
+        },
+        requestConfluence: async () => makeHttpResponse(200, { accountId: 'reader-med' }),
+      },
+      async () => {
+        // 220-entry valid chain: seq 5 belongs to project MED (kept visible), the rest to OTHER
+        // (filtered out) so the resolver scan must continue past the newest 200-entry window.
+        for (let i = 1; i <= 220; i++) {
+          await AuditLogService.append({
+            actorAccountId: 'u1',
+            action: 'SYNC_LIVE',
+            targetKey: i === 5 ? 'MED-1' : `OTHER-${i}`,
+            details: { projectKey: i === 5 ? 'MED' : 'OTHER', issueKey: i === 5 ? 'MED-1' : `OTHER-${i}` },
+            authMethod: 'FORGE_USER_SESSION',
+          });
+        }
+
+        // Corrupt (tamper) entry seq 210 in the newest window: entryHash no longer matches.
+        const victimKey = 'medtrace:audit:entry:210';
+        const victim = await forgeKvs.kvs.get(victimKey);
+        assert.ok(victim && victim.seq === 210);
+        await forgeKvs.kvs.set(victimKey, { ...victim, details: { ...victim.details, projectKey: 'OTHER-TAMPERED' } });
+
+        const logs = await resolverHandler(
+          {
+            call: { functionKey: 'getAuditLog', payload: { limit: 20 } },
+            context: { extension: { type: 'jira:projectPage', project: { key: 'MED' } } },
+          },
+          { principal: { accountId: 'reader-med' } }
+        );
+
+        // The scan crossed the newest (broken) window and still returns the MED entry from the
+        // older window (RBAC-scoped), proving the two-page traversal the merge operates on.
+        assert.strictEqual(logs.length, 1);
+        assert.strictEqual(logs[0].targetKey, 'MED-1');
+
+        // Multi-page merge semantics: page 1 (newest window [21..220]) is invalid at seq 210 and
+        // page 2 (older window [1..20]) is valid. NOTE: the merged status rides on the resolver
+        // response per the declared AuditLogPageResult contract; the Forge resolver transport
+        // (JSON round-trip) drops custom props on arrays, so the merge itself is asserted through
+        // the same exported helper the resolver loop applies to the fetched window metadata.
+        const page1 = await AuditLogService.getAuditLog(200, undefined);
+        assert.deepStrictEqual(
+          { valid: page1.chainIntegrity.valid, verifiedThroughSeq: page1.chainIntegrity.verifiedThroughSeq, brokenAtSeq: page1.chainIntegrity.brokenAtSeq },
+          { valid: false, verifiedThroughSeq: 209, brokenAtSeq: 210 }
+        );
+        const page2 = await AuditLogService.getAuditLog(200, 21);
+        assert.deepStrictEqual(
+          { valid: page2.chainIntegrity.valid, verifiedThroughSeq: page2.chainIntegrity.verifiedThroughSeq, brokenAtSeq: page2.chainIntegrity.brokenAtSeq },
+          { valid: true, verifiedThroughSeq: 20, brokenAtSeq: null }
+        );
+
+        // Newest window invalid, oldest valid -> response reports INVALID with the NEWEST break
+        // and the minimum verifiedThroughSeq (a later valid window never overwrites an invalid one).
+        assert.deepStrictEqual(
+          mergeChainIntegrityWindows(page1.chainIntegrity, page2.chainIntegrity),
+          { valid: false, verifiedThroughSeq: 20, brokenAtSeq: 210 }
+        );
+        // ... and the reverse fetch order (valid first, then invalid) must stay invalid too.
+        assert.deepStrictEqual(
+          mergeChainIntegrityWindows(page2.chainIntegrity, page1.chainIntegrity),
+          { valid: false, verifiedThroughSeq: 20, brokenAtSeq: 210 }
+        );
+        // Two broken windows keep the FIRST (newest) break in scan order.
+        assert.strictEqual(
+          mergeChainIntegrityWindows(
+            { valid: false, verifiedThroughSeq: 209, brokenAtSeq: 210 },
+            { valid: false, verifiedThroughSeq: 40, brokenAtSeq: 41 }
+          ).brokenAtSeq,
+          210
+        );
+        // A null/empty final page never erases a held status (resolver skips null when a real
+        // status is held); two valid windows AND-merge to valid with the minimum floor.
+        assert.deepStrictEqual(
+          mergeChainIntegrityWindows(
+            { valid: true, verifiedThroughSeq: 150, brokenAtSeq: null },
+            { valid: true, verifiedThroughSeq: 20, brokenAtSeq: null }
+          ),
+          { valid: true, verifiedThroughSeq: 20, brokenAtSeq: null }
+        );
+      }
+    );
+  });
+
   test.it('isolates LIVE suites per project while keeping DEMO visible, blocks cross-project write IDOR, and blocks Confluence-only syncLiveSuite without Jira access', async () => {
     const { ComplianceEngine } = require('../dist/compliance-engine');
     const {
@@ -3349,17 +3702,26 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
   });
 
   test.it('syncLiveSuite rejects unbalanced parentheses in custom JQL', async () => {
-    await assert.rejects(
-      () =>
-        resolverHandler(
-          {
-            call: { functionKey: 'syncLiveSuite', payload: { jql: 'status = Done) OR (key != EMPTY' } },
-            context: { extension: { type: 'jira:projectPage', project: { key: 'MED' } } },
-          },
-          { principal: { accountId: 'acc-jql' } }
-        ),
-      /unbalanced/i
-    );
+    // Non-Forge run: the explicit local auth bypass gates resolver auth checks so payload
+    // validation (unbalanced JQL) is reached without Atlassian API mocks.
+    const origBypass = process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS;
+    process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS = '1';
+    try {
+      await assert.rejects(
+        () =>
+          resolverHandler(
+            {
+              call: { functionKey: 'syncLiveSuite', payload: { jql: 'status = Done) OR (key != EMPTY' } },
+              context: { extension: { type: 'jira:projectPage', project: { key: 'MED' } } },
+            },
+            { principal: { accountId: 'acc-jql' } }
+          ),
+        /unbalanced/i
+      );
+    } finally {
+      if (origBypass === undefined) delete process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS;
+      else process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS = origBypass;
+    }
   });
 
   test.it('getComplianceSuite reuses Confluence page permissions checked during reconcileConfluenceSpecs without duplicate page fetches', async () => {
@@ -3381,6 +3743,9 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
       {
         requestJira: async (routeObj) => {
           const r = routeToString(routeObj);
+          if (r.includes('/rest/api/3/myself')) {
+            return makeHttpResponse(200, { accountId: 'reader-df', active: true });
+          }
           if (r.includes('/rest/api/3/mypermissions')) {
             return makeHttpResponse(200, { permissions: { BROWSE_PROJECTS: { havePermission: true } } });
           }
@@ -3649,5 +4014,392 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
         assert.strictEqual(Object.hasOwn(missJson, 'availableKeys'), false);
       }
     );
+  });
+
+  test.it('redactStringWithRestrictedLink preserves unrelated spec tokens like SRS-201 when the short code is a bare prefix', () => {
+    const { redactStringWithRestrictedLink } = require('../dist/seeder-identity.js');
+    const barePrefixLink = {
+      spec: {
+        id: 'srs-9',
+        pageId: '9',
+        title: 'SRS: Confidential Flow Limiter Spec',
+        sha256Hash: '',
+        lastSignedHash: '',
+      },
+      signature: { artifactSha256: '' },
+    };
+    const redacted = redactStringWithRestrictedLink(
+      'Violation on SRS-201 (Alert Lamp) and SRS: Confidential Flow Limiter Spec draft.',
+      barePrefixLink
+    );
+    assert.ok(redacted.includes('SRS-201'), 'Unrelated spec token SRS-201 must survive redaction');
+    assert.ok(
+      !redacted.includes('SRS: Confidential Flow Limiter Spec'),
+      'Full restricted title must still be redacted'
+    );
+    assert.ok(redacted.includes('Restricted Confluence Specification'));
+
+    const tokenLink = {
+      spec: {
+        id: 'srs-910',
+        pageId: '910',
+        title: 'SRS-910: Alarm Lamp Control',
+        sha256Hash: '',
+        lastSignedHash: '',
+      },
+      signature: { artifactSha256: '' },
+    };
+    const tokenRedacted = redactStringWithRestrictedLink(
+      'SRS-910 drift detected on SRS-910: Alarm Lamp Control',
+      tokenLink
+    );
+    assert.ok(!tokenRedacted.includes('SRS-910'), 'A real spec-token short code must be redacted');
+    assert.ok(!tokenRedacted.includes('Alarm Lamp Control'));
+  });
+
+  test.it('assertOperatorAuthorizedForTarget retains caller identity and scope checks in DEMO mode', async () => {
+    const { assertOperatorAuthorizedForTarget } = require('../dist/index.js');
+
+    await withForgeMocks(
+      {
+        requestJira: async () => makeHttpResponse(200, {}),
+        requestConfluence: async () => makeHttpResponse(200, {}),
+      },
+      async () => {
+        await SeederService.seedEnterpriseDemoSuite('op-seed-demo', 'SYSTEM_INIT');
+        assert.strictEqual((await SeederService.getActiveComplianceSuite()).datasetMode, 'DEMO');
+
+        // 1. Missing accountId must still be rejected in DEMO mode.
+        await assert.rejects(
+          () =>
+            assertOperatorAuthorizedForTarget(
+              { context: { extension: { type: 'jira:projectPage', project: { key: 'MED' } } } },
+              { hazardKey: 'HAZ-101' }
+            ),
+          /Unauthorized: Authenticated Atlassian accountId is required/
+        );
+
+        // 2. A valid authenticated caller passes the DEMO-mode base checks (per-issue target checks are skipped).
+        await assertOperatorAuthorizedForTarget(
+          {
+            context: { accountId: 'demo-op', extension: { type: 'jira:projectPage', project: { key: 'MED' } } },
+          },
+          { hazardKey: 'HAZ-101' }
+        );
+      }
+    );
+  });
+
+  test.it('verifyJiraIdentity fails closed when /myself omits or mismatches accountId', async () => {
+    const { verifyJiraIdentity } = require('../dist/rbac.js');
+    let myselfResponse = { active: true };
+    await withForgeMocks(
+      {
+        requestJira: async (routeObj) => {
+          const r = routeToString(routeObj);
+          if (r.includes('/rest/api/3/myself')) {
+            return makeHttpResponse(200, myselfResponse);
+          }
+          return makeHttpResponse(200, {});
+        },
+      },
+      async () => {
+        // Missing accountId: fail closed instead of silently treating the session as a match.
+        await assert.rejects(
+          () => verifyJiraIdentity('expected-account'),
+          /Forbidden: Authenticated Jira session account mismatch/
+        );
+        myselfResponse = { accountId: 'different-account', active: true };
+        await assert.rejects(
+          () => verifyJiraIdentity('expected-account'),
+          /Forbidden: Authenticated Jira session account mismatch/
+        );
+        myselfResponse = { accountId: 'expected-account', active: true };
+        await verifyJiraIdentity('expected-account');
+      }
+    );
+  });
+
+  test.it('getAuditLog accepts a payload projectKey scope and filters entries to that project', async () => {
+    const { ComplianceEngine: CE } = require('../dist/compliance-engine.js');
+    const { AuditLogService } = require('../dist/audit-log.js');
+    const linkAcme = CE.evaluateTraceLink(
+      { id: 'haz-acme-s', key: 'HAZ-ACME-9', title: 'ACME Haz', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-9121', status: 'ACTION_REQUIRED' },
+      { id: 'srs-9121', pageId: '9121', title: 'SRS-9121', version: 1, sha256Hash: 'b'.repeat(64), lastSignedHash: '', isSignatureInvalidated: false, contentSnippet: 'Spec', lastUpdated: '2026-11-24T00:00:00Z' },
+      { id: 'w-acme-s', key: 'ACME-9', title: 'ACME Work', status: 'In Progress', assignee: 'Alice' },
+      { id: 't-acme-s', testKey: 'TEST-ACME-9', title: 'Test ACME', testType: 'Unit Test', status: 'UNTESTED' },
+      { id: 'sig-acme-s', signedBy: '', signedAt: '', role: 'QA', meaning: '', artifactSha256: '', isValid: false },
+      undefined,
+      { linkId: 'link-acme-s' }
+    );
+    const linkMed = CE.evaluateTraceLink(
+      { id: 'haz-med-s', key: 'HAZ-MED-9', title: 'MED Haz', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-9122', status: 'ACTION_REQUIRED' },
+      { id: 'srs-9122', pageId: '9122', title: 'SRS-9122', version: 1, sha256Hash: 'c'.repeat(64), lastSignedHash: '', isSignatureInvalidated: false, contentSnippet: 'Spec', lastUpdated: '2026-11-24T00:00:00Z' },
+      { id: 'w-med-s', key: 'MED-9', title: 'MED Work', status: 'In Progress', assignee: 'Bob' },
+      { id: 't-med-s', testKey: 'TEST-MED-9', title: 'Test MED', testType: 'Unit Test', status: 'UNTESTED' },
+      { id: 'sig-med-s', signedBy: '', signedAt: '', role: 'QA', meaning: '', artifactSha256: '', isValid: false },
+      undefined,
+      { linkId: 'link-med-s' }
+    );
+
+    await withForgeMocks(
+      {
+        requestJira: async (routeObj) => {
+          const r = routeToString(routeObj);
+          if (r.includes('/rest/api/3/myself')) {
+            return makeHttpResponse(200, { accountId: 'audit-viewer', active: true });
+          }
+          return makeHttpResponse(200, { permissions: { BROWSE_PROJECTS: { havePermission: true } } });
+        },
+        requestConfluence: async (routeObj) => {
+          const r = routeToString(routeObj);
+          if (r === '/wiki/rest/api/user/current') {
+            return makeHttpResponse(200, { accountId: 'audit-viewer', type: 'known' });
+          }
+          return makeHttpResponse(200, {});
+        },
+      },
+      async () => {
+        await SeederService.saveComplianceSuite(
+          CE.generateComplianceReport([linkAcme, linkMed], 'LIVE', 'Audit Scope Suite', { initialized: true }),
+          0
+        );
+        await AuditLogService.append({
+          actorAccountId: 'acc-1',
+          action: 'RECORD_TEST_RESULT',
+          targetKey: 'TEST-ACME-9',
+          details: { projectKey: 'ACME', hazardKey: 'HAZ-ACME-9' },
+          authMethod: 'FORGE_USER_SESSION',
+        });
+        await AuditLogService.append({
+          actorAccountId: 'acc-1',
+          action: 'RECORD_TEST_RESULT',
+          targetKey: 'TEST-MED-9',
+          details: { projectKey: 'MED', hazardKey: 'HAZ-MED-9' },
+          authMethod: 'FORGE_USER_SESSION',
+        });
+
+        const acmeLogs = await resolverHandler(
+          {
+            call: { functionKey: 'getAuditLog', payload: { limit: 10, projectKey: 'acme' } },
+            context: { extension: { type: 'confluence:globalPage' } },
+          },
+          { principal: { accountId: 'audit-viewer' } }
+        );
+        assert.ok(Array.isArray(acmeLogs));
+        assert.strictEqual(acmeLogs.length, 1);
+        assert.strictEqual(acmeLogs[0].targetKey, 'TEST-ACME-9');
+        assert.strictEqual(acmeLogs.scanCapped, undefined, 'scanCapped stays optional when the service omits it');
+
+        const medLogs = await resolverHandler(
+          {
+            call: { functionKey: 'getAuditLog', payload: { limit: 10, projectKey: 'MED' } },
+            context: { extension: { type: 'confluence:globalPage' } },
+          },
+          { principal: { accountId: 'audit-viewer' } }
+        );
+        assert.strictEqual(medLogs.length, 1);
+        assert.strictEqual(medLogs[0].targetKey, 'TEST-MED-9');
+
+        await assert.rejects(
+          () =>
+            resolverHandler(
+              {
+                call: { functionKey: 'getAuditLog', payload: { projectKey: 'BAD KEY!' } },
+                context: { extension: { type: 'confluence:globalPage' } },
+              },
+              { principal: { accountId: 'audit-viewer' } }
+            ),
+          /Bad Request: Invalid Jira projectKey format/
+        );
+      }
+    );
+  });
+
+  test.it('assertAuthorizedOperator cursor-paginates global spaces so page-2 write spaces pass the probe', async () => {
+    const { assertAuthorizedOperator } = require('../dist/rbac.js');
+    const requestedRoutes = [];
+    const page1Globals = Array.from({ length: 8 }, (_, i) => ({ id: `g${i + 1}`, key: `G${i + 1}`, type: 'global' }));
+    const page1Personals = Array.from({ length: 17 }, (_, i) => ({ id: `p${i + 1}`, key: `~u${i + 1}`, type: 'personal' }));
+
+    await withForgeMocks(
+      {
+        requestJira: async () => makeHttpResponse(200, {}),
+        requestConfluence: async (routeObj) => {
+          const r = routeToString(routeObj);
+          requestedRoutes.push(r);
+          if (r === '/wiki/rest/api/user/current') {
+            return makeHttpResponse(200, { accountId: 'conf-page2-op', type: 'known' });
+          }
+          if (r.includes('/wiki/api/v2/spaces?type=global')) {
+            if (r.includes('cursor=')) {
+              return makeHttpResponse(200, {
+                results: [
+                  { id: 'g9', key: 'G9', type: 'global' },
+                  { id: 'g10', key: 'G10', type: 'global' },
+                ],
+              });
+            }
+            return makeHttpResponse(200, {
+              results: [...page1Globals, ...page1Personals],
+              _links: { next: '/wiki/api/v2/spaces?type=global&limit=25&cursor=c2' },
+            });
+          }
+          if (r === '/wiki/api/v2/spaces/g10/operations') {
+            return makeHttpResponse(200, { operations: [{ operation: 'administer', targetType: 'space' }] });
+          }
+          if (/\/wiki\/api\/v2\/spaces\/g\d+\/operations/.test(r)) {
+            return makeHttpResponse(200, { operations: [{ operation: 'read', targetType: 'page' }] });
+          }
+          return makeHttpResponse(200, {});
+        },
+      },
+      async () => {
+        const caller = await assertAuthorizedOperator(
+          { context: { accountId: 'conf-page2-op', extension: { type: 'confluence:globalPage' } } },
+          undefined
+        );
+        assert.strictEqual(caller.accountId, 'conf-page2-op');
+        assert.ok(
+          requestedRoutes.some((r) => r.includes('cursor=c2')),
+          `Expected cursor pagination to fetch page 2, saw: ${JSON.stringify(requestedRoutes)}`
+        );
+      }
+    );
+  });
+
+  test.it('forgeUserIdentityResolver cursor-paginates global spaces so page-2 editors can sign Part 11 approvals', async () => {
+    const { forgeUserIdentityResolver } = require('../dist/seeder-identity.js');
+    const page1 = Array.from({ length: 25 }, (_, i) => ({ id: `s${i + 1}`, key: `S${i + 1}`, type: 'global' }));
+
+    await withForgeMocks(
+      {
+        requestConfluence: async (routeObj) => {
+          const r = routeToString(routeObj);
+          if (r === '/wiki/rest/api/user/current') {
+            return makeHttpResponse(200, { accountId: 'conf-signer-2', displayName: 'Signer Two' });
+          }
+          if (r.includes('/wiki/api/v2/spaces?type=global')) {
+            if (r.includes('cursor=')) {
+              return makeHttpResponse(200, { results: [{ id: 's26', key: 'S26', type: 'global' }] });
+            }
+            return makeHttpResponse(200, {
+              results: page1,
+              _links: { next: '/wiki/api/v2/spaces?type=global&limit=25&cursor=c2' },
+            });
+          }
+          if (r === '/wiki/api/v2/spaces/s26/operations') {
+            return makeHttpResponse(200, { operations: [{ operation: 'update', targetType: 'page' }] });
+          }
+          if (/\/wiki\/api\/v2\/spaces\/s\d+\/operations/.test(r)) {
+            return makeHttpResponse(200, { operations: [{ operation: 'read', targetType: 'page' }] });
+          }
+          return makeHttpResponse(200, {});
+        },
+      },
+      async () => {
+        const identity = await forgeUserIdentityResolver.resolveSignerIdentity({
+          actorAccountId: 'conf-signer-2',
+          extensionType: 'confluence:globalPage',
+        });
+        assert.strictEqual(identity.accountId, 'conf-signer-2');
+        assert.match(identity.role, /Compliance/);
+      }
+    );
+  });
+
+  test.it('createLiveProofScenario resolves the neutral Jira link type dynamically instead of hardcoding Relates', async () => {
+    const { LiveProofScenarioService } = require('../dist/live-proof-scenario.js');
+    const { LiveIngestionService: LIS } = require('../dist/ingestion.js');
+    const linkBodies = [];
+    let issueSeq = 0;
+    const origSync = LIS.syncFromAtlassian;
+    LIS.syncFromAtlassian = async () => ({
+      success: true,
+      datasetMode: 'LIVE',
+      jiraIssuesScanned: 3,
+      confluencePagesScanned: 1,
+      linkedPairsFound: 1,
+      driftDetectedCount: 0,
+      warnings: [],
+      summary: {
+        projectName: 'LPS',
+        datasetMode: 'LIVE',
+        initialized: true,
+        standards: ['IEC 62304'],
+        totalHazards: 1,
+        classCCount: 1,
+        classBCount: 0,
+        classACount: 0,
+        verifiedPercentage: 0,
+        releaseBlocked: false,
+        blockingReasons: [],
+        signatureDriftCount: 0,
+        traceLinks: [{ work: { key: 'LPS-3' } }],
+        lastAuditTimestamp: new Date().toISOString(),
+      },
+    });
+
+    try {
+      await withForgeMocks(
+        {
+          requestJira: async (routeObj, opts) => {
+            const r = routeToString(routeObj);
+            if (r.startsWith('/rest/api/3/mypermissions')) {
+              return makeHttpResponse(200, {
+                permissions: {
+                  CREATE_ISSUES: { havePermission: true },
+                  EDIT_ISSUES: { havePermission: true },
+                  LINK_ISSUES: { havePermission: true },
+                },
+              });
+            }
+            if (r === '/rest/api/3/issueLinkType') {
+              return makeHttpResponse(200, { issueLinkTypes: [{ name: 'Blocks' }, { name: 'RELATES' }] });
+            }
+            if (r === '/rest/api/3/issue' && opts?.method === 'POST') {
+              issueSeq += 1;
+              return makeHttpResponse(201, { id: String(7000 + issueSeq), key: `LPS-${issueSeq}` });
+            }
+            if (r === '/rest/api/3/issueLink' && opts?.method === 'POST') {
+              linkBodies.push(JSON.parse(opts.body));
+              return makeHttpResponse(204, {});
+            }
+            if (r === '/rest/api/3/issue/LPS-3/remotelink' && opts?.method === 'POST') {
+              return makeHttpResponse(201, { id: 77 });
+            }
+            return makeHttpResponse(404, {});
+          },
+          requestConfluence: async (routeObj, opts) => {
+            const r = routeToString(routeObj);
+            if (r.startsWith('/wiki/api/v2/spaces/')) {
+              return makeHttpResponse(200, { operations: [{ operation: 'create', targetType: 'page' }] });
+            }
+            if (r.includes('/wiki/api/v2/spaces')) {
+              return makeHttpResponse(200, { results: [{ id: '556', key: 'LPS' }] });
+            }
+            if (r === '/wiki/api/v2/pages' && opts?.method === 'POST') {
+              return makeHttpResponse(200, {
+                id: '988',
+                title: JSON.parse(opts.body).title,
+                _links: { base: 'https://medtrace.example/wiki', webui: '/spaces/LPS/pages/988/SRS' },
+              });
+            }
+            return makeHttpResponse(404, {});
+          },
+        },
+        async () => {
+          const result = await LiveProofScenarioService.createScenario({ projectKey: 'LPS', actorAccountId: 'lps-op' });
+          assert.strictEqual(result.success, true);
+          assert.deepStrictEqual(result.issueLinksCreated, ['LPS-1->LPS-3', 'LPS-2->LPS-3']);
+          assert.strictEqual(linkBodies.length, 2);
+          for (const body of linkBodies) {
+            assert.strictEqual(body.type.name, 'RELATES', 'Case-insensitive "relates" link type must be preferred');
+          }
+        }
+      );
+    } finally {
+      LIS.syncFromAtlassian = origSync;
+    }
   });
 });

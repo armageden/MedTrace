@@ -156,4 +156,40 @@ describe('FE-04: TransitionModal global vs issue gate and fail-closed empty suit
     expect(screen.getByText('Linked Hazard Verification Satisfied (MED-42):')).toBeInTheDocument();
     expect(screen.getByText('Transition to "Done" Authorized')).toBeInTheDocument();
   });
+
+  it('matches Proof Test and re-verification task keys via the shared backend gate policy', () => {
+    const link = makeLink('MED-42', 'VERIFIED');
+    link.test = { ...link.test, testKey: 'TEST-88' };
+    link.reverificationTaskKey = 'MED-900';
+    const summary = makeSummary({ traceLinks: [link] });
+
+    const { rerender } = render(
+      <TransitionModal
+        isOpen={true}
+        onClose={() => {}}
+        result={{ result: true, evaluatedIssueKey: 'TEST-88' }}
+        summary={summary}
+      />
+    );
+
+    // The verification test key matches the link: NOT "Unlinked Issue Permitted".
+    expect(
+      screen.getByText('Linked Hazard Verification Satisfied (TEST-88):')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Unlinked Issue Permitted:')).not.toBeInTheDocument();
+
+    rerender(
+      <TransitionModal
+        isOpen={true}
+        onClose={() => {}}
+        result={{ result: true, evaluatedIssueKey: 'MED-900' }}
+        summary={summary}
+      />
+    );
+
+    expect(
+      screen.getByText('Linked Hazard Verification Satisfied (MED-900):')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Unlinked Issue Permitted:')).not.toBeInTheDocument();
+  });
 });

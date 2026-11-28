@@ -6,6 +6,8 @@ export interface ConfirmSeedModalProps {
   isOpen: boolean;
   currentMode?: 'DEMO' | 'LIVE';
   linkCount?: number;
+  /** False when the LIVE suite is uninitialized (fresh install) — shows a simple load confirmation instead of overwrite copy. */
+  suiteInitialized?: boolean;
   isSubmitting?: boolean;
   isBusy?: boolean;
   onConfirm: () => void;
@@ -16,6 +18,7 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
   isOpen,
   currentMode = 'LIVE',
   linkCount = 0,
+  suiteInitialized = true,
   isSubmitting = false,
   isBusy = false,
   onConfirm,
@@ -44,6 +47,7 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
   if (!isOpen) return null;
 
   const isLive = currentMode === 'LIVE';
+  const isFreshLiveInstall = isLive && !suiteInitialized;
 
   return (
     <div
@@ -64,7 +68,7 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
         aria-describedby={descId}
         style={{
           maxWidth: 480,
-          borderTop: '6px solid var(--mt-danger-bold)',
+          borderTop: `6px solid ${isFreshLiveInstall ? 'var(--mt-brand-bg)' : 'var(--mt-danger-bold)'}`,
         }}
       >
         <div
@@ -89,37 +93,43 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
               <AlertTriangle size={24} color="var(--mt-danger-text)" />
             </div>
             <div>
-              <div
-                style={{
-                  fontSize: 11,
-                  fontWeight: 700,
-                  color: 'var(--mt-danger-text)',
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.4px',
-                }}
-              >
-                Destructive Dataset Overwrite Warning
-              </div>
-              <h2
-                id={titleId}
-                style={{
-                  margin: '2px 0 0',
-                  fontSize: 17,
-                  fontWeight: 800,
-                  color: 'var(--mt-text-primary)',
-                }}
-              >
-                {isLive
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                color: isFreshLiveInstall ? 'var(--mt-brand-text)' : 'var(--mt-danger-text)',
+                textTransform: 'uppercase',
+                letterSpacing: '0.4px',
+              }}
+            >
+              {isFreshLiveInstall ? 'Demo Dataset Loader' : 'Destructive Dataset Overwrite Warning'}
+            </div>
+            <h2
+              id={titleId}
+              style={{
+                margin: '2px 0 0',
+                fontSize: 17,
+                fontWeight: 800,
+                color: 'var(--mt-text-primary)',
+              }}
+            >
+              {isFreshLiveInstall
+                ? 'Load the Demo Dataset into This Workspace?'
+                : isLive
                   ? 'Overwrite Initialized LIVE Data with DEMO Suite?'
                   : 'Reset Active DEMO Compliance Suite?'}
-              </h2>
+            </h2>
             </div>
           </div>
           <button
             type="button"
             onClick={handleClose}
             disabled={busy}
-            aria-label="Close overwrite confirmation dialog"
+            aria-label={
+              isFreshLiveInstall
+                ? 'Close demo dataset confirmation dialog'
+                : 'Close overwrite confirmation dialog'
+            }
             className="mt-icon-btn"
           >
             <X size={20} />
@@ -138,7 +148,21 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
               color: 'var(--mt-text-secondary)',
             }}
           >
-            {isLive ? (
+            {isFreshLiveInstall ? (
+              <>
+                <strong>Seed Demo Suite loads the demo dataset</strong> for this workspace: a modeled
+                DEMO compliance suite for exploring the IEC 62304 &amp; ISO 14971 traceability
+                engine. Nothing is overwritten — this workspace has no initialized compliance data
+                yet, so no Jira Site Administrator permission is needed.
+                <div style={{ marginTop: 8, color: 'var(--mt-text-muted)' }}>
+                  Forge partitions compliance storage per product (<strong>Jira</strong> vs{' '}
+                  <strong>Confluence</strong>), so this loads the demo suite into this surface&apos;s
+                  own partition; underlying Jira issues and Confluence pages are not modified, and
+                  you can re-run <em>Sync Live Atlassian</em> at any time to track live artifacts
+                  instead.
+                </div>
+              </>
+            ) : isLive ? (
               <>
                 <strong style={{ color: 'var(--mt-danger-text)' }}>
                   Warning: Active mode is LIVE.
@@ -157,10 +181,10 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
                 <div style={{ marginTop: 8, color: 'var(--mt-text-muted)' }}>
                   Overwriting an initialized LIVE suite requires Jira Site Administrator (
                   <code>ADMINISTER</code>) permission on the server and records a pre-overwrite
-                  recovery snapshot in Forge KVS and the audit log. Forge KVS compliance state is
-                  tenant-wide across Jira and Confluence; underlying Jira issues and Confluence pages
-                  are not deleted, and you can re-run <em>Sync Live Atlassian</em> to restore live
-                  compliance tracking.
+                  recovery snapshot in Forge KVS and the audit log. Forge partitions compliance
+                  storage per product (<strong>Jira</strong> vs <strong>Confluence</strong>);
+                  underlying Jira issues and Confluence pages are not deleted, and you can re-run{' '}
+                  <em>Sync Live Atlassian</em> to restore live compliance tracking.
                 </div>
               </>
             ) : (
@@ -208,7 +232,11 @@ export const ConfirmSeedModal: React.FC<ConfirmSeedModalProps> = ({
               color: 'var(--ds-text-inverse, #ffffff)',
             }}
           >
-            {busy ? 'Seeding Demo Suite…' : 'Confirm Overwrite & Seed Demo'}
+            {busy
+              ? 'Seeding Demo Suite…'
+              : isFreshLiveInstall
+                ? 'Load Demo Dataset'
+                : 'Confirm Overwrite & Seed Demo'}
           </button>
         </div>
       </div>

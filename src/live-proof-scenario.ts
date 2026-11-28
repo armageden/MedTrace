@@ -270,12 +270,42 @@ export class LiveProofScenarioService {
         throw new Error('Unable to derive an absolute Confluence page URL for the Jira remote link.');
       }
 
+      // Resolve the neutral Jira link type dynamically (mirror SeederService semantics): prefer the
+      // case-insensitive "relates" type, then a neutral non-safety type, then the first available.
+      let issueLinkTypeName = 'Relates';
+      try {
+        const ltResp = await client.requestJira(route`/rest/api/3/issueLinkType`);
+        if (ltResp.status === 200) {
+          const ltJson = (await ltResp.json().catch(() => ({}))) as {
+            issueLinkTypes?: Array<{ name?: string }>;
+          };
+          const types = Array.isArray(ltJson.issueLinkTypes) ? ltJson.issueLinkTypes : [];
+          const relates = types.find((t) => String(t?.name || '').trim().toLowerCase() === 'relates');
+          const neutral = types.find(
+            (t) =>
+              t?.name &&
+              !/\b(test(s|ed|ing)?|verif(y|ies|ied|ication)|mitigat|hazard|risk)\b/i.test(
+                String(t.name)
+              )
+          );
+          if (relates?.name) {
+            issueLinkTypeName = relates.name;
+          } else if (neutral?.name) {
+            issueLinkTypeName = String(neutral.name);
+          } else if (types[0]?.name) {
+            issueLinkTypeName = String(types[0].name);
+          }
+        }
+      } catch {
+        // Keep the neutral 'Relates' default when the lookup fails.
+      }
+
       const linkIssues = async (inwardKey: string, outwardKey: string): Promise<void> => {
         const res = await client.requestJira(route`/rest/api/3/issueLink`, {
           method: 'POST',
           headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            type: { name: 'Relates' },
+            type: { name: issueLinkTypeName },
             inwardIssue: { key: inwardKey },
             outwardIssue: { key: outwardKey },
           }),

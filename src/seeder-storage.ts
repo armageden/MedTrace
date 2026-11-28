@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import { kvs } from '@forge/kvs';
-import { cloneJsonValue, measureJsonBytes, sanitizeKvsKeySegment } from './crypto-utils';
+import { canonicalJsonStringify, cloneJsonValue, measureJsonBytes, sanitizeKvsKeySegment } from './crypto-utils';
 import { ComplianceSummary, TraceLink } from './types';
 
 export const SUITE_META_KEY = 'medtrace:compliance:suite_meta';
@@ -378,5 +379,61 @@ export function resolveTraceLinkByHazard(
       (!cleanSpec || (l.spec?.id || '').toLowerCase() === cleanSpec) &&
       (!cleanWork || (l.work?.key || '').toLowerCase() === cleanWork)
   );
+}
+
+// ===========================================================================
+// Trace-link shard integrity (HMAC-SHA256 over the canonicalized link payload)
+// ===========================================================================
+
+/** Resolves the MAC subject: the link payload without its own integrity envelope. */
+function linkIntegrityPayload(link: TraceLink): Omit<TraceLink, 'integrity'> {
+  const { integrity: _envelope, ...payload } = link;
+  return payload;
+}
+
+/**
+ * Computes the deterministic HMAC-SHA256 shard-integrity MAC over the canonicalized
+ * (key-sorted) trace-link payload, excluding the `integrity` envelope itself.
+ */
+export function computeTraceLinkIntegrityMac(link: TraceLink, secret: string): string {
+  return crypto.createHmac('sha256', secret).update(canonicalJsonStringify(linkIntegrityPayload(link))).digest('hex');
+}
+
+/**
+ * Returns a copy of the link with an `integrity: { alg: 'HMAC-SHA256', mac }` envelope attached.
+ * When `secret` is empty the link is returned unchanged so legacy (envelope-free) writes stay valid.
+ */
+export function attachTraceLinkIntegrity(link: TraceLink, secret: string): TraceLink {
+  if (!secret) return link;
+  return { ...link, integrity: { alg: 'HMAC-SHA256', mac: computeTraceLinkIntegrityMac(link, secret) } };
+}
+
+/**
+ * Returns a copy of the link without its integrity envelope so content diffing
+ * (previous vs. re-evaluated links) compares domain state, not MAC bytes.
+ */
+export function stripTraceLinkIntegrity(link: TraceLink): TraceLink {
+  if (!link.integrity) return link;
+  return linkIntegrityPayload(link);
+}
+
+/**
+ * Load-time integrity gate for persisted trace-link shards. Links WITHOUT an envelope
+ * (legacy shards) load unchanged, and verification is skipped when no secret is configured.
+ * On a MAC mismatch the link is force-marked with the least invasive honest fail state the
+ * seeder controls (`complianceState: 'SAFETY_VIOLATION'` plus a per-link violation note)
+ * instead of crashing the suite load; the stored shard itself is never mutated.
+ */
+export function enforceTraceLinkIntegrity(link: TraceLink, secret: string): TraceLink {
+  const envelope = link.integrity;
+  if (!envelope || !envelope.mac || !secret) return link;
+  const expected = computeTraceLinkIntegrityMac(link, secret);
+  if (expected === envelope.mac) return link;
+  const note = `SHARD_INTEGRITY_VIOLATION: stored ${envelope.alg} MAC does not match the recomputed HMAC-SHA256 over this link's canonicalized payload; the persisted shard may have been tampered with or corrupted.`;
+  return {
+    ...link,
+    complianceState: 'SAFETY_VIOLATION',
+    violations: [...(Array.isArray(link.violations) ? link.violations : []), note],
+  };
 }
 

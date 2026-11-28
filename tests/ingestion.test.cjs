@@ -240,7 +240,7 @@ test.describe('TeamworkGraphService Unit Tests (CS-08)', () => {
         });
       },
       requestTeamworkGraph: async () => {
-        throw new Error('requestTeamworkGraph must not be called without includeSpecOwners');
+        throw new Error('requestTeamworkGraph must not be called by queryIssueGraphContext');
       },
     });
 
@@ -269,162 +269,6 @@ test.describe('TeamworkGraphService Unit Tests (CS-08)', () => {
         assert.strictEqual(asUserCalls, 0, 'APP callerMode must not call api.asUser()');
         assert.ok(asAppCalls > 0, 'APP callerMode must use api.asApp()');
         assert.strictEqual(appRes.source, 'JIRA_REST');
-      }
-    );
-  });
-
-  test.it('includeSpecOwners queries Teamwork Graph confluencePageOwners (USER only, opt-in)', async () => {
-    const twgCalls = [];
-    const makeClient = (twgImpl) => ({
-      requestJira: async (routeObj) => {
-        const r = String(routeObj?.value || routeObj);
-        if (r.includes('/remotelink')) {
-          return makeJsonResponse(200, [
-            {
-              application: { type: 'com.atlassian.confluence' },
-              globalId: 'appId=c1&pageId=81001',
-              relationship: 'relates to',
-              object: { title: 'SRS-81001: Watchdog', url: 'https://example.atlassian.net/wiki/pages/81001' },
-            },
-          ]);
-        }
-        return makeJsonResponse(200, {
-          id: '10901',
-          key: 'MED-901',
-          self: 'https://api.atlassian.com/ex/jira/12345678-1234-1234-1234-1234567890ab/rest/api/3/issue/10901',
-          fields: {
-            summary: 'Watchdog Clamp',
-            status: { name: 'In Progress', statusCategory: { name: 'In Progress' } },
-            issuelinks: [],
-          },
-        });
-      },
-      requestTeamworkGraph: twgImpl,
-    });
-    const ownersResponse = () =>
-      makeJsonResponse(200, {
-        data: {
-          confluencePageOwners: {
-            edges: [{ node: { __typename: 'AtlassianUser', accountId: 'acc-1', name: 'Ada' } }],
-          },
-        },
-      });
-
-    // (a) USER + includeSpecOwners: one TWG call per pageId, owners parsed
-    await withForgeMocks(
-      {
-        asUserImpl: () =>
-          makeClient(async (query, variables, operationName) => {
-            twgCalls.push({ query, variables, operationName });
-            return ownersResponse();
-          }),
-      },
-      async () => {
-        const res = await TeamworkGraphService.queryIssueGraphContext('MED-901', {
-          includeSpecOwners: true,
-        });
-        assert.strictEqual(twgCalls.length, 1);
-        assert.strictEqual(twgCalls[0].operationName, 'medtrace_specPageOwners');
-        assert.strictEqual(
-          twgCalls[0].variables.id,
-          'ari:cloud:confluence:12345678-1234-1234-1234-1234567890ab:page/81001'
-        );
-        assert.ok(twgCalls[0].query.includes('confluencePageOwners'));
-        assert.ok(!twgCalls[0].query.includes('email'), 'query must not request email');
-        assert.deepStrictEqual(res.specOwners, [{ pageId: '81001', accountId: 'acc-1', name: 'Ada' }]);
-        assert.strictEqual(res.teamworkGraphStatus, 'OK');
-      }
-    );
-
-        // (b) GraphQL errors array with no valid data -> ERROR status, no throw
-    twgCalls.length = 0;
-    await withForgeMocks(
-      {
-        asUserImpl: () =>
-          makeClient(async (query, variables, operationName) => {
-            twgCalls.push({ query, variables, operationName });
-            return makeJsonResponse(200, { errors: [{ message: 'x' }] });
-          }),
-      },
-      async () => {
-        const res = await TeamworkGraphService.queryIssueGraphContext('MED-901', {
-          includeSpecOwners: true,
-        });
-        assert.strictEqual(twgCalls.length, 1);
-        assert.strictEqual(res.teamworkGraphStatus, 'ERROR');
-        assert.deepStrictEqual(res.specOwners, []);
-      }
-    );
-
-    // (b2) Partial GraphQL errors alongside valid AtlassianUser edges -> keeps owners & OK status
-    twgCalls.length = 0;
-    await withForgeMocks(
-      {
-        asUserImpl: () =>
-          makeClient(async (query, variables, operationName) => {
-            twgCalls.push({ query, variables, operationName });
-            return makeJsonResponse(200, {
-              errors: [{ message: 'AppUser cannot be resolved (thread 103766)' }],
-              data: {
-                confluencePageOwners: {
-                  edges: [
-                    { node: null },
-                    { node: { __typename: 'AppUser', id: 'app-1' } },
-                    { node: { __typename: 'AtlassianUser', accountId: 'acc-real', name: 'farhan tanvir' } },
-                  ],
-                },
-              },
-            });
-          }),
-      },
-      async () => {
-        const res = await TeamworkGraphService.queryIssueGraphContext('MED-901', {
-          includeSpecOwners: true,
-        });
-        assert.strictEqual(twgCalls.length, 1);
-        assert.strictEqual(res.teamworkGraphStatus, 'OK');
-        assert.deepStrictEqual(res.specOwners, [
-          { pageId: '81001', accountId: 'acc-real', name: 'farhan tanvir' },
-        ]);
-      }
-    );
-
-    // (c) APP mode -> TWG never called, SKIPPED_APP_MODE
-    twgCalls.length = 0;
-    await withForgeMocks(
-      {
-        asAppImpl: () =>
-          makeClient(async (query, variables, operationName) => {
-            twgCalls.push({ query, variables, operationName });
-            return ownersResponse();
-          }),
-      },
-      async () => {
-        const res = await TeamworkGraphService.queryIssueGraphContext('MED-901', {
-          callerMode: 'APP',
-          includeSpecOwners: true,
-        });
-        assert.strictEqual(twgCalls.length, 0, 'APP mode must not call requestTeamworkGraph');
-        assert.strictEqual(res.teamworkGraphStatus, 'SKIPPED_APP_MODE');
-        assert.strictEqual(res.specOwners, undefined);
-      }
-    );
-
-    // (d) includeSpecOwners omitted -> TWG never called, fields absent
-    twgCalls.length = 0;
-    await withForgeMocks(
-      {
-        asUserImpl: () =>
-          makeClient(async (query, variables, operationName) => {
-            twgCalls.push({ query, variables, operationName });
-            return ownersResponse();
-          }),
-      },
-      async () => {
-        const res = await TeamworkGraphService.queryIssueGraphContext('MED-901');
-        assert.strictEqual(twgCalls.length, 0);
-        assert.strictEqual(res.specOwners, undefined);
-        assert.strictEqual(res.teamworkGraphStatus, undefined);
       }
     );
   });
@@ -475,49 +319,6 @@ test.describe('TeamworkGraphService Unit Tests (CS-08)', () => {
       async () => {
         assert.strictEqual(resolveCloudId(undefined), undefined);
         assert.strictEqual(resolveConfluenceCloudId(undefined), confUuid);
-      }
-    );
-
-    // Split Jira & Confluence UUIDs: includeSpecOwners queries TWG with Confluence UUID, not Jira UUID
-    const twgIds = [];
-    await withForgeMocks(
-      {
-        appContext: {
-          installation: {
-            contexts: [
-              { cloudId: ctxJiraUuid, toString: () => `ari:cloud:jira::site/${ctxJiraUuid}` },
-              { cloudId: confUuid, toString: () => `ari:cloud:confluence::site/${confUuid}` },
-            ],
-          },
-        },
-        asUserImpl: () => ({
-          requestJira: async (routeObj) => {
-            const r = String(routeObj?.value || routeObj);
-            if (r.includes('/remotelink')) {
-              return makeJsonResponse(200, [
-                {
-                  application: { type: 'com.atlassian.confluence' },
-                  globalId: 'appId=c1&pageId=81001',
-                  object: { title: 'SRS-81001', url: 'https://example.atlassian.net/wiki/pages/81001' },
-                },
-              ]);
-            }
-            return makeJsonResponse(200, {
-              id: '10901',
-              key: 'MED-901',
-              self: `https://api.atlassian.com/ex/jira/${jiraUuid}/rest/api/3/issue/10901`,
-              fields: { summary: 'Test', status: { name: 'In Progress' }, issuelinks: [] },
-            });
-          },
-          requestTeamworkGraph: async (_q, vars) => {
-            twgIds.push(vars.id);
-            return makeJsonResponse(200, { data: { confluencePageOwners: { edges: [] } } });
-          },
-        }),
-      },
-      async () => {
-        await TeamworkGraphService.queryIssueGraphContext('MED-901', { includeSpecOwners: true });
-        assert.deepStrictEqual(twgIds, [`ari:cloud:confluence:${confUuid}:page/81001`]);
       }
     );
   });
@@ -3272,6 +3073,73 @@ test.describe('Task 1C-Ingestion: Confluence Revert Non-Resurrection & 3-Attempt
     );
   });
 
+  test.it('reconcileConfluenceSpecs keeps Part 11 signatures valid when only the user-context fetch 404s but the app-level fetch confirms the page exists', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const specBody = '<p>signed spec body</p>';
+    const shaOrig = sha256Hex(specBody);
+    const verifiedLink = ComplianceEngine.evaluateTraceLink(
+      { id: 'haz-404b', key: 'HAZ-404-2', title: 'User 404 Hazard', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-8405', status: 'MITIGATED' },
+      { id: 'srs-8405', pageId: '8405', title: 'SRS-8405', version: 1, sha256Hash: shaOrig, lastSignedHash: shaOrig, isSignatureInvalidated: false, contentSnippet: 'signed spec', lastUpdated: '2026-11-24T00:00:00Z' },
+      { id: 'w-404b', key: 'MED-405', title: 'Work 404B', status: 'Done', assignee: 'Alice' },
+      { id: 't-404b', testKey: 'TST-405', title: 'Test 405', testType: 'Unit Test', status: 'PASSED', evidenceUrl: 'https://ci.example/1', executionDate: '2026-11-24T00:00:00Z' },
+      { id: 'sig-404b', signedBy: 'Alice', signedByAccountId: 'acc-1', signedAt: '2026-11-24T00:00:00Z', role: 'QA', meaning: 'Approved', artifactSha256: shaOrig, isValid: true },
+      undefined,
+      { linkId: 'link-404b' }
+    );
+    assert.strictEqual(verifiedLink.complianceState, 'VERIFIED', 'Test precondition: link must start VERIFIED');
+    const suite = ComplianceEngine.generateComplianceReport([verifiedLink], 'LIVE', 'User 404 Suite', { initialized: true });
+
+    await withForgeMocks(
+      {
+        kvsMock,
+        // Only the user-context fetch 404s; the app-level fetch still finds the page unchanged,
+        // so a user-scoped permission gap must never revoke a valid Part 11 signature.
+        asUserImpl: () => ({ requestJira: async () => makeJsonResponse(404, {}), requestConfluence: async () => makeJsonResponse(404, { message: 'Page does not exist' }) }),
+        asAppImpl: () => ({
+          requestJira: async () => makeJsonResponse(404, {}),
+          requestConfluence: async () =>
+            makeJsonResponse(200, {
+              id: '8405',
+              title: 'SRS-8405',
+              version: { number: 1 },
+              body: { storage: { value: specBody } },
+            }),
+        }),
+      },
+      async () => {
+        await SeederService.saveComplianceSuite(suite, 0);
+
+        const reconciled = await LiveIngestionService.reconcileConfluenceSpecs(suite, {
+          allowAppFallback: true,
+          actorAccountId: 'user404-reconcile',
+        });
+
+        const link = reconciled.traceLinks.find((l) => l.spec.pageId === '8405');
+        assert.ok(link, 'Link for the user-404 spec page must remain in the suite');
+        assert.strictEqual(link.spec.isSignatureInvalidated, false);
+        assert.strictEqual(link.signature.isValid, true);
+        assert.strictEqual(link.complianceState, 'VERIFIED');
+
+        const reloaded = await SeederService.getActiveComplianceSuite();
+        const persisted = reloaded.traceLinks.find((l) => l.spec.pageId === '8405');
+        assert.ok(persisted, 'Unchanged link must remain persisted in KVS');
+        assert.strictEqual(persisted.spec.isSignatureInvalidated, false);
+        assert.strictEqual(persisted.signature.isValid, true);
+
+        const entries = await AuditLogService.getAuditLog(20);
+        assert.strictEqual(
+          entries.filter((e) => e.action === 'CONFLUENCE_PAGE_DRIFT').length,
+          0,
+          `Expected no CONFLUENCE_PAGE_DRIFT audit entries, saw actions ${JSON.stringify(entries.map((e) => e.action))}`
+        );
+
+        // Release gate must still pass for the affected Jira work item.
+        const gate = ComplianceEngine.evaluateIssueReleaseGate('MED-405', reconciled);
+        assert.strictEqual(gate.result, true);
+      }
+    );
+  });
+
   test.it('syncFromAtlassian sets syncIncomplete: true when truncated with 0 safety matches on uninitialized workspace', async () => {
     const kvsMock = createFullMockForgeKvs();
     const plainTask = {
@@ -3680,5 +3548,254 @@ test.describe('Task 1C-Ingestion: Confluence Revert Non-Resurrection & 3-Attempt
       assert.strictEqual(persisted.initialized, false);
       assert.strictEqual(persisted.traceLinks.length, 0);
     });
+  });
+
+  test.it('custom-JQL sync preserves the sync-incomplete failsafe for projects it never fully scanned', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const specBody = '<p>SRS-6101</p>';
+    const fsxLink = ComplianceEngine.evaluateTraceLink(
+      { id: 'haz-fsx', key: 'HAZ-FSX-1', title: 'FSX Haz', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-6101', status: 'MITIGATED' },
+      { id: 'srs-6101', pageId: '6101', title: 'SRS-6101', version: 1, sha256Hash: sha256Hex(specBody), lastSignedHash: '', isSignatureInvalidated: false, contentSnippet: 'Spec', lastUpdated: '2026-11-24T00:00:00Z' },
+      { id: 'w-fsx', key: 'FSX-1', title: 'Work FSX-1', status: 'In Progress', assignee: 'Alice' },
+      { id: 't-fsx', testKey: 'TST-FSX-1', title: 'Test FSX-1', testType: 'Unit Test', status: 'UNTESTED' },
+      { id: 'sig-fsx', signedBy: '', signedAt: '', role: 'QA', meaning: '', artifactSha256: '', isValid: false },
+      undefined,
+      { linkId: 'link-fsx-1' }
+    );
+    const mockClient = () => ({
+      requestJira: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/rest/api/3/search/jql')) {
+          return makeJsonResponse(200, {
+            issues: [
+              {
+                id: '6101',
+                key: 'FSX-1',
+                fields: {
+                  summary: 'FSX safety control',
+                  status: { name: 'In Progress', statusCategory: { key: 'new' } },
+                  labels: ['class-c'],
+                  issuetype: { name: 'Task' },
+                  project: { key: 'FSX', name: 'FSX' },
+                  issuelinks: [],
+                },
+              },
+            ],
+            isLast: true,
+          });
+        }
+        if (r.includes('/remotelink')) {
+          return makeJsonResponse(200, [
+            { object: { url: 'https://site.atlassian.net/wiki/spaces/FSX/pages/6101', title: 'SRS-6101' } },
+          ]);
+        }
+        return makeJsonResponse(404, {});
+      },
+      requestConfluence: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/wiki/api/v2/pages/6101')) {
+          return makeJsonResponse(200, {
+            id: '6101',
+            title: 'SRS-6101',
+            version: { number: 1 },
+            body: { storage: { value: specBody } },
+          });
+        }
+        return makeJsonResponse(200, { results: [] });
+      },
+    });
+
+    await withForgeMocks({ kvsMock, asAppImpl: mockClient }, async () => {
+      await SeederService.saveComplianceSuite(
+        ComplianceEngine.generateComplianceReport([fsxLink], 'LIVE', 'FSX Suite', {
+          initialized: true,
+          syncIncomplete: true,
+          incompleteProjectKeys: ['FSX'],
+        }),
+        0
+      );
+
+      // 1. Custom-JQL run scans only a filtered subset: the sync-incomplete failsafe must survive.
+      const jqlRes = await LiveIngestionService.syncFromAtlassian(
+        { projectKey: 'FSX', jql: 'project = "FSX" AND labels = "class-c"', callerMode: 'APP' },
+        'acc-fsx'
+      );
+      assert.strictEqual(jqlRes.truncated, false);
+      assert.strictEqual(jqlRes.summary.syncIncomplete, true, 'Custom-JQL run must not clear the sync-incomplete failsafe');
+      assert.ok(
+        Array.isArray(jqlRes.summary.incompleteProjectKeys) && jqlRes.summary.incompleteProjectKeys.includes('FSX'),
+        `Expected FSX retained in incompleteProjectKeys, saw ${JSON.stringify(jqlRes.summary.incompleteProjectKeys)}`
+      );
+
+      // 2. Exhaustive default-JQL project sync clears the failsafe for the scanned project.
+      const fullRes = await LiveIngestionService.syncFromAtlassian(
+        { projectKey: 'FSX', callerMode: 'APP' },
+        'acc-fsx'
+      );
+      assert.strictEqual(fullRes.truncated, false);
+      assert.strictEqual(fullRes.summary.syncIncomplete, undefined);
+      assert.strictEqual(
+        fullRes.summary.incompleteProjectKeys,
+        undefined,
+        'Exhaustive project sync must clear the incomplete-projects failsafe'
+      );
+    });
+  });
+
+  test.it('truncated sync seeds linked-role owners from the existing suite so linked Hazard issues are not duplicated as standalone links', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const specBody = '<p>SRS-901</p>';
+    const trlLink = ComplianceEngine.evaluateTraceLink(
+      { id: 'haz-trl', key: 'TRL-2', title: 'Hazard TRL-2', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-901', status: 'MITIGATED', source: 'JIRA_ISSUE' },
+      { id: 'srs-901', pageId: '90101', title: 'SRS-901', version: 1, sha256Hash: sha256Hex(specBody), lastSignedHash: '', isSignatureInvalidated: false, contentSnippet: 'Spec', lastUpdated: '2026-11-24T00:00:00Z' },
+      { id: 'w-trl', key: 'TRL-1', title: 'Pump safety control', status: 'Done', assignee: 'Alice' },
+      { id: 't-trl', testKey: 'TST-TRL-1', title: 'Test TRL-1', testType: 'Unit Test', status: 'UNTESTED' },
+      { id: 'sig-trl', signedBy: '', signedAt: '', role: 'QA', meaning: '', artifactSha256: '', isValid: false },
+      undefined,
+      { linkId: 'link-trl-1' }
+    );
+
+    const mockClient = () => ({
+      requestJira: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/rest/api/3/search/jql')) {
+          // Truncation: only the linked Hazard issue TRL-2 lands in this page; the owning work item TRL-1 is never scanned.
+          return makeJsonResponse(200, {
+            issues: [
+              {
+                id: '9002',
+                key: 'TRL-2',
+                fields: {
+                  summary: 'Hazard TRL-2',
+                  status: { name: 'Open', statusCategory: { key: 'new' } },
+                  labels: ['medtrace-hazard'],
+                  issuetype: { name: 'Hazard' },
+                  project: { key: 'TRL', name: 'TRL' },
+                  issuelinks: [],
+                },
+              },
+            ],
+            nextPageToken: 'page-2',
+            isLast: false,
+          });
+        }
+        if (r.includes('/remotelink')) {
+          return makeJsonResponse(200, []);
+        }
+        return makeJsonResponse(404, {});
+      },
+      requestConfluence: async () => makeJsonResponse(200, { results: [] }),
+    });
+
+    await withForgeMocks({ kvsMock, asAppImpl: mockClient }, async () => {
+      await SeederService.saveComplianceSuite(
+        ComplianceEngine.generateComplianceReport([trlLink], 'LIVE', 'TRL Suite', { initialized: true }),
+        0
+      );
+
+      const res = await LiveIngestionService.syncFromAtlassian(
+        { projectKey: 'TRL', maxIssues: 1, callerMode: 'APP' },
+        'acc-trl'
+      );
+      assert.strictEqual(res.truncated, true);
+      assert.ok(
+        !res.summary.traceLinks.some((l) => l.work?.key === 'TRL-2'),
+        'Linked Hazard TRL-2 must not be duplicated as a standalone work-item trace link'
+      );
+      assert.ok(
+        res.summary.traceLinks.some((l) => l.work?.key === 'TRL-1'),
+        'Existing TRL-1 trace link must be preserved across the truncated sync'
+      );
+      assert.strictEqual(res.summary.traceLinks.length, 1);
+    });
+  });
+
+  test.it('syncFromAtlassian survives a transient per-issue enrichment failure with a warning instead of rejecting the batch', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const specBody = '<p>SRS-6201</p>';
+    const { TeamworkGraphService: TGS } = require('../dist/teamwork-graph.js');
+    const origQueryIssueGraphContext = TGS.queryIssueGraphContext;
+    TGS.queryIssueGraphContext = async (issueKey, opts) => {
+      if (String(issueKey).toUpperCase() === 'RSX-2') {
+        throw new Error('Transient teamwork graph outage');
+      }
+      return origQueryIssueGraphContext.call(TGS, issueKey, opts);
+    };
+
+    const mockClient = () => ({
+      requestJira: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/rest/api/3/search/jql')) {
+          return makeJsonResponse(200, {
+            issues: [
+              {
+                id: '6201',
+                key: 'RSX-1',
+                fields: {
+                  summary: 'RSX safety control',
+                  status: { name: 'In Progress', statusCategory: { key: 'new' } },
+                  labels: ['class-c'],
+                  issuetype: { name: 'Task' },
+                  project: { key: 'RSX', name: 'RSX' },
+                  issuelinks: [],
+                },
+              },
+              {
+                id: '6202',
+                key: 'RSX-2',
+                fields: {
+                  summary: 'RSX second control',
+                  status: { name: 'In Progress', statusCategory: { key: 'new' } },
+                  labels: ['class-b'],
+                  issuetype: { name: 'Task' },
+                  project: { key: 'RSX', name: 'RSX' },
+                  issuelinks: [],
+                },
+              },
+            ],
+            isLast: true,
+          });
+        }
+        if (r.includes('/remotelink')) {
+          if (r.includes('RSX-1')) {
+            return makeJsonResponse(200, [
+              { object: { url: 'https://site.atlassian.net/wiki/spaces/RSX/pages/6201', title: 'SRS-6201' } },
+            ]);
+          }
+          return makeJsonResponse(200, []);
+        }
+        return makeJsonResponse(404, {});
+      },
+      requestConfluence: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/wiki/api/v2/pages/6201')) {
+          return makeJsonResponse(200, {
+            id: '6201',
+            title: 'SRS-6201',
+            version: { number: 1 },
+            body: { storage: { value: specBody } },
+          });
+        }
+        return makeJsonResponse(200, { results: [] });
+      },
+    });
+
+    try {
+      await withForgeMocks({ kvsMock, asAppImpl: mockClient }, async () => {
+        const res = await LiveIngestionService.syncFromAtlassian(
+          { projectKey: 'RSX', callerMode: 'APP' },
+          'acc-rsx'
+        );
+        assert.strictEqual(res.success, true, 'A transient per-issue failure must not reject the whole sync');
+        assert.ok(
+          res.warnings.some((w) => /RSX-2/.test(w) && /enrichment failed/i.test(w)),
+          `Expected a per-issue enrichment warning for RSX-2, saw: ${JSON.stringify(res.warnings)}`
+        );
+        assert.ok(res.summary.traceLinks.some((l) => l.work?.key === 'RSX-1'), 'Healthy issue RSX-1 must still be ingested');
+        assert.ok(!res.summary.traceLinks.some((l) => l.work?.key === 'RSX-2'), 'Failed issue must be excluded from this run');
+      });
+    } finally {
+      TGS.queryIssueGraphContext = origQueryIssueGraphContext;
+    }
   });
 });

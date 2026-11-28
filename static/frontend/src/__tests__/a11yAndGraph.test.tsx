@@ -20,6 +20,8 @@ import { ComplianceSummary, TraceLink } from '../types';
 let mockViewport = { x: 0, y: 0, zoom: 1 };
 let lastRenderedEdges: Edge[] = [];
 let lastRenderedNodes: Node[] = [];
+let mockFitView = vi.fn();
+let lastRenderedMinZoom: number | undefined = undefined;
 
 vi.mock('@xyflow/react', () => ({
   Position: { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' },
@@ -29,10 +31,13 @@ vi.mock('@xyflow/react', () => ({
   Controls: () => null,
   MiniMap: () => null,
   useViewport: () => mockViewport,
+  useReactFlow: () => ({ fitView: mockFitView }),
+  ReactFlowProvider: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
   ReactFlow: ({
     nodes = [],
     edges = [],
     nodeTypes = {},
+    minZoom,
     onNodeClick,
     onEdgeClick,
     children,
@@ -40,12 +45,14 @@ vi.mock('@xyflow/react', () => ({
     nodes?: Node[];
     edges?: Edge[];
     nodeTypes?: NodeTypes;
+    minZoom?: number;
     onNodeClick?: (event: React.MouseEvent, node: Node) => void;
     onEdgeClick?: (event: React.MouseEvent, edge: Edge) => void;
     children?: React.ReactNode;
   }) => {
     lastRenderedNodes = nodes;
     lastRenderedEdges = edges;
+    lastRenderedMinZoom = minZoom;
     return (
       <div data-testid="react-flow-canvas">
         {children}
@@ -185,6 +192,8 @@ describe('FE-08..FE-10: Dialog a11y stack/focus trap/restore, table semantics, a
     mockViewport = { x: 0, y: 0, zoom: 1 };
     lastRenderedEdges = [];
     lastRenderedNodes = [];
+    lastRenderedMinZoom = undefined;
+    mockFitView = vi.fn();
     mockedInvokeResolver.mockImplementation(async (key) => {
       if (key === 'queryGraphContext') return null;
       if (key === 'verifyAuditChain') {
@@ -540,6 +549,28 @@ describe('FE-08..FE-10: Dialog a11y stack/focus trap/restore, table semantics, a
     }
   });
 
+  it('passes minZoom={0.2} and re-runs fitView when the rendered node count grows from 1 link to N', async () => {
+    const onSelect = vi.fn();
+    const oneLink = makeSummary([makeLink({ id: 'a' })], 'LIVE');
+    const { rerender } = render(<LineageGraph summary={oneLink} onSelectTraceLink={onSelect} />);
+
+    // Declarative fitView handles the initial mount; the count-change effect must not fire on mount.
+    expect(lastRenderedMinZoom).toBe(0.2);
+    expect(mockFitView).not.toHaveBeenCalled();
+
+    const twoLinks = makeSummary([makeLink({ id: 'a' }), makeLink({ id: 'b' })], 'LIVE');
+    rerender(<LineageGraph summary={twoLinks} onSelectTraceLink={onSelect} />);
+
+    await waitFor(() => {
+      expect(mockFitView).toHaveBeenCalledTimes(1);
+    });
+
+    // A poll re-render with the same node count must not re-fit again.
+    rerender(<LineageGraph summary={twoLinks} onSelectTraceLink={onSelect} />);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(mockFitView).toHaveBeenCalledTimes(1);
+  });
+
   it('supports compact AuditHeader Actions menu keyboard navigation and renders BlastRadiusCard', async () => {
     const summary = makeSummary([makeLink({ id: '1' })], 'LIVE');
     const onSyncLive = vi.fn();
@@ -757,5 +788,67 @@ describe('FE-08..FE-10: Dialog a11y stack/focus trap/restore, table semantics, a
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it('labels SignatureNode accurately for signed, invalidated (drift), and never-signed states', () => {
+    const onSelect = vi.fn();
+
+    const signedLink = makeLink({ id: 'sig-signed' });
+    signedLink.signature = {
+      id: 'sig-signed-1',
+      signedBy: 'Alice QA',
+      signedAt: '2026-01-01T00:00:00.000Z',
+      role: 'QA Lead',
+      meaning: 'Safety approval',
+      artifactSha256: 'abc12345',
+      isValid: true,
+    };
+
+    const { rerender } = render(
+      <LineageGraph summary={makeSummary([signedLink], 'LIVE')} onSelectTraceLink={onSelect} />
+    );
+    const signedBtn = screen.getByRole('button', {
+      name: 'Electronic Attestation: Signed by Alice QA',
+    });
+    expect(signedBtn).toHaveTextContent('SIGNED');
+
+    // Drift: prior signature metadata present but hash no longer valid (INVALIDATED badge)
+    const invalidatedLink = makeLink({ id: 'sig-invalidated' });
+    invalidatedLink.signature = {
+      id: 'sig-invalidated-1',
+      signedBy: '',
+      signedAt: '',
+      role: 'QA Lead',
+      meaning: 'Safety approval',
+      artifactSha256: 'abc12345',
+      isValid: false,
+    };
+    rerender(
+      <LineageGraph summary={makeSummary([invalidatedLink], 'LIVE')} onSelectTraceLink={onSelect} />
+    );
+    const invalidatedBtn = screen.getByRole('button', {
+      name: 'Electronic Attestation: Invalidated (signature drift)',
+    });
+    expect(invalidatedBtn).toHaveTextContent('INVALIDATED');
+    expect(screen.queryByRole('button', { name: /Invalidated by Unsigned/ })).not.toBeInTheDocument();
+
+    // Never signed: no prior signature metadata at all (UNSIGNED badge)
+    const unsignedLink = makeLink({ id: 'sig-unsigned' });
+    unsignedLink.signature = {
+      id: 'sig-unsigned-1',
+      signedBy: '',
+      signedAt: '',
+      role: 'QA Lead',
+      meaning: 'Safety approval',
+      artifactSha256: '',
+      isValid: false,
+    };
+    rerender(
+      <LineageGraph summary={makeSummary([unsignedLink], 'LIVE')} onSelectTraceLink={onSelect} />
+    );
+    const unsignedBtn = screen.getByRole('button', {
+      name: 'Electronic Attestation: Unsigned (awaiting sign-off)',
+    });
+    expect(unsignedBtn).toHaveTextContent('UNSIGNED');
   });
 });
