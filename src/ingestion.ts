@@ -766,8 +766,15 @@ export class LiveIngestionService {
 
     // Identify Hazard/Test Jira issues already linked via `issuelinks` to a Work issue in this scan
     // so we don't fabricate duplicate standalone `HAZ-<testKey>` trace links for them.
+    // Seed from the existing suite on partial scans (cursor resume, truncation, or custom JQL) too:
+    // those runs never see every linked Hazard/Test issue, so the existing suite is the only
+    // complete record of which issues are already owned as linked roles.
     const linkedRoleOwners = new Set<string>();
-    if (resumedFromCursor && existingSuite.datasetMode === 'LIVE' && existingSuite.initialized !== false) {
+    if (
+      (resumedFromCursor || truncated || normalized.hasCustomJql) &&
+      existingSuite.datasetMode === 'LIVE' &&
+      existingSuite.initialized !== false
+    ) {
       for (const link of existingSuite.traceLinks) {
         if (link.hazard?.source === 'JIRA_ISSUE' && link.hazard.key) {
           linkedRoleOwners.add(link.hazard.key.trim().toUpperCase());
@@ -1321,6 +1328,7 @@ export class LiveIngestionService {
     const seenBuiltLinkIds = new Set<string>();
     const baselineUpdates: BaselineMutationRecord[] = [];
     const processedWorkKeys = new Set<string>();
+    const failedEnrichmentKeys = new Set<string>();
     const unprocessedKeys: string[] = [];
     let linkedPairsFound = 0;
     let driftDetectedCount = 0;
@@ -1340,14 +1348,34 @@ export class LiveIngestionService {
       }
 
       const batch = issues.slice(i, i + LIVE_SYNC_CONCURRENCY_BATCH_SIZE);
-      const batchResults = await Promise.all(batch.map((issue) => processIssue(issue)));
-      for (const issue of batch) {
-        const keyUpper = typeof issue?.key === 'string' ? issue.key.trim().toUpperCase() : '';
-        if (keyUpper) {
-          processedWorkKeys.add(keyUpper);
+      const batchResults = await Promise.all(
+        batch.map(async (issue) => {
+          const keyUpper = typeof issue?.key === 'string' ? issue.key.trim().toUpperCase() : '';
+          try {
+            return { keyUpper, result: await processIssue(issue) };
+          } catch (err: unknown) {
+            // Per-issue resilience: one transient graph-context failure must not reject the whole batch.
+            const msg = err instanceof Error ? err.message : String(err);
+            warnings.push(
+              `Live sync issue enrichment failed for ${keyUpper || 'unknown issue'}; excluded from this run: ${msg}`
+            );
+            return { keyUpper, result: undefined };
+          }
+        })
+      );
+      for (const item of batchResults) {
+        if (item.result) {
+          if (item.keyUpper) {
+            processedWorkKeys.add(item.keyUpper);
+          }
+        } else if (item.result === undefined && item.keyUpper) {
+          // Failed enrichment: keep the key pending for the next/resumed sync and preserve any existing link.
+          failedEnrichmentKeys.add(item.keyUpper);
+          unprocessedKeys.push(item.keyUpper);
         }
       }
-      for (const result of batchResults) {
+      for (const item of batchResults) {
+        const result = item.result;
         if (!result) continue;
         if (result.skipped) {
           skippedUntaggedCount++;
@@ -1379,6 +1407,7 @@ export class LiveIngestionService {
       const seenLinkIds = new Set(traceLinks.map((l) => l.id));
       let preservedTruncatedCount = 0;
       let preservedFilteredJqlCount = 0;
+      let preservedFailedEnrichmentCount = 0;
       const browsePermCache = new Map<string, boolean>();
 
       const isLinkInUnbrowsableProject = async (link: TraceLink): Promise<boolean> => {
@@ -1435,6 +1464,7 @@ export class LiveIngestionService {
           Boolean(
             syncedProjectPrefix && hasStandardPrefix && !workKeyUpper.startsWith(syncedProjectPrefix)
           ) || (await isLinkInUnbrowsableProject(existingLink));
+        const isFailedEnrichment = Boolean(workKeyUpper && failedEnrichmentKeys.has(workKeyUpper));
         const isUnprocessedTruncated = Boolean(
           (truncated || resumedFromCursor) && workKeyUpper && !processedWorkKeys.has(workKeyUpper)
         );
@@ -1442,17 +1472,20 @@ export class LiveIngestionService {
           normalized.hasCustomJql &&
             !isOtherProject &&
             !isUnprocessedTruncated &&
+            !isFailedEnrichment &&
             (!workKeyUpper || !processedWorkKeys.has(workKeyUpper))
         );
 
         if (
-          (isOtherProject || isUnprocessedTruncated || isExcludedByFilteredJql) &&
+          (isOtherProject || isUnprocessedTruncated || isExcludedByFilteredJql || isFailedEnrichment) &&
           !seenLinkIds.has(existingLink.id)
         ) {
           traceLinks.push(cloneJsonValue(existingLink));
           seenLinkIds.add(existingLink.id);
           if (isOtherProject) {
             preservedOtherProjectCount++;
+          } else if (isFailedEnrichment) {
+            preservedFailedEnrichmentCount++;
           } else if (isUnprocessedTruncated) {
             preservedTruncatedCount++;
           } else {
@@ -1476,6 +1509,11 @@ export class LiveIngestionService {
       if (preservedFilteredJqlCount > 0) {
         warnings.push(
           `Preserved ${preservedFilteredJqlCount} existing trace link(s) outside the filtered JQL query scope.`
+        );
+      }
+      if (preservedFailedEnrichmentCount > 0) {
+        warnings.push(
+          `Preserved ${preservedFailedEnrichmentCount} existing trace link(s) for issue(s) whose enrichment failed transiently.`
         );
       }
     }
@@ -1517,6 +1555,13 @@ export class LiveIngestionService {
       if (truncated) {
         const additions = normalized.projectKey ? [normalized.projectKey] : syncedProjects;
         return Array.from(new Set([...prevIncompleteProjects, ...additions].filter(Boolean)));
+      }
+      if (normalized.hasCustomJql) {
+        // Custom-JQL runs scan only a filtered subset of issues: never clear the sync-incomplete
+        // failsafe for projects this run did not exhaustively scan.
+        return normalized.projectKey
+          ? Array.from(new Set([...prevIncompleteProjects, normalized.projectKey]))
+          : prevIncompleteProjects;
       }
       if (normalized.projectKey) {
         return prevIncompleteProjects.filter((p) => p !== normalized.projectKey);

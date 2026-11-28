@@ -11,12 +11,6 @@ export interface QueryIssueGraphContextOptions {
    */
   requireConfluenceLinkToEnrich?: boolean;
   /**
-   * When true and callerMode is USER, queries the Teamwork Graph `confluencePageOwners`
-   * curated query for the linked Confluence pages and attaches `specOwners`.
-   * Skipped in APP mode (Teamwork Graph is user-context only) and when no pageIds exist.
-   */
-  includeSpecOwners?: boolean;
-  /**
    * When true, skips the extra `/rest/api/3/issue/{key}` metadata call and reuses `preloadedIssue`
    * fields already retrieved from `/rest/api/3/search/jql`.
    */
@@ -150,101 +144,6 @@ function parseStatus(raw: unknown): { name?: string; category?: string } | undef
 
 type ForgeClient = ReturnType<typeof api.asApp> | ReturnType<typeof api.asUser>;
 
-const SPEC_OWNERS_MAX_PAGES = 5;
-
-const SPEC_OWNERS_TWG_QUERY = `query medtrace_specPageOwners($id: ID!) {
-  confluencePageOwners(id: $id, first: 25) {
-    edges { node { __typename ... on AtlassianUser { accountId name } } }
-  }
-}`;
-
-export type SpecOwnersStatus = 'OK' | 'EMPTY' | 'ERROR';
-
-/**
- * Queries the Teamwork Graph `confluencePageOwners` curated query for up to 5 unique
- * Confluence pageIds (sequential calls, user-context client required). Extracts any valid
- * `AtlassianUser` edges even when GraphQL `errors` includes partial/app-owner errors;
- * non-200 responses, thrown errors, or GraphQL errors with zero valid owners on a page yield
- * status `ERROR` while keeping owners already collected; zero owners with all calls OK yields `EMPTY`.
- */
-export async function fetchSpecOwnersFromTeamworkGraph(
-  client: ReturnType<typeof api.asUser>,
-  cloudId: string,
-  pageIds: string[]
-): Promise<{ owners: SpecOwnerRef[]; status: SpecOwnersStatus }> {
-  const uniquePageIds = [...new Set(pageIds.filter((id) => typeof id === 'string' && id))].slice(
-    0,
-    SPEC_OWNERS_MAX_PAGES
-  );
-  const owners: SpecOwnerRef[] = [];
-  let status: SpecOwnersStatus = 'OK';
-
-  for (const pageId of uniquePageIds) {
-    const pageAri = `ari:cloud:confluence:${cloudId}:page/${pageId}`;
-    try {
-      const resp = await client.requestTeamworkGraph(
-        SPEC_OWNERS_TWG_QUERY,
-        { id: pageAri },
-        'medtrace_specPageOwners'
-      );
-      if (resp.status !== 200) {
-        status = 'ERROR';
-        console.warn(
-          `[TeamworkGraph] specOwners query failed (status=${resp.status}): non-200 response`
-        );
-        continue;
-      }
-      const json: unknown = await resp.json();
-      const graphErrors = isRecord(json) && Array.isArray(json.errors) ? json.errors : undefined;
-      const edges =
-        isRecord(json) &&
-        isRecord(json.data) &&
-        isRecord(json.data.confluencePageOwners) &&
-        Array.isArray(json.data.confluencePageOwners.edges)
-          ? json.data.confluencePageOwners.edges
-          : [];
-      const seenOnPage = new Set<string>();
-      for (const edge of edges) {
-        const node = isRecord(edge) && isRecord(edge.node) ? edge.node : undefined;
-        if (!node) continue;
-        if (typeof node.__typename === 'string' && node.__typename !== 'AtlassianUser') continue;
-        if (typeof node.name !== 'string' || !node.name) continue;
-        const accountId = typeof node.accountId === 'string' && node.accountId ? node.accountId : undefined;
-        const dedupeKey = accountId || node.name;
-        if (seenOnPage.has(dedupeKey)) continue;
-        seenOnPage.add(dedupeKey);
-        owners.push({ pageId, ...(accountId !== undefined ? { accountId } : {}), name: node.name });
-      }
-      if (graphErrors && graphErrors.length > 0) {
-        const messages = graphErrors
-          .map((e) => (isRecord(e) && typeof e.message === 'string' ? e.message : ''))
-          .filter(Boolean);
-        if (seenOnPage.size === 0) {
-          status = 'ERROR';
-          console.warn(
-            `[TeamworkGraph] specOwners query failed (status=${resp.status}):`,
-            messages.join('; ') || 'GraphQL errors'
-          );
-        } else {
-          console.warn(
-            `[TeamworkGraph] specOwners query returned partial GraphQL error(s) for page ${pageId}; kept ${seenOnPage.size} AtlassianUser owner(s):`,
-            messages.join('; ') || 'GraphQL partial error'
-          );
-        }
-      }
-    } catch (err: unknown) {
-      status = 'ERROR';
-      console.warn('[TeamworkGraph] specOwners query error:', formatErrorMessage(err));
-    }
-  }
-
-  if (status === 'OK' && owners.length === 0) status = 'EMPTY';
-  console.log(
-    `[TeamworkGraph] specOwners ${uniquePageIds.join(',')}: ${owners.length} owner(s) from ${uniquePageIds.length} page(s), status=${status}`
-  );
-  return { owners, status };
-}
-
 interface JiraIssueRestMetadata {
   issueId?: string;
   issueSelf?: string;
@@ -330,8 +229,7 @@ async function fetchConfluenceRemoteLinks(
 /**
  * Jira REST issue + `/remotelink` Graph Context Service.
  * Queries Jira REST issue metadata and Jira `/remotelink` Confluence references
- * (`JIRA_REST` + `JIRA_REMOTELINK_REST`), with an optional Teamwork Graph
- * `confluencePageOwners` step for spec owners when `includeSpecOwners` is set.
+ * (`JIRA_REST` + `JIRA_REMOTELINK_REST`).
  */
 export class TeamworkGraphService {
   /**
@@ -397,27 +295,6 @@ export class TeamworkGraphService {
       issuelinks,
       confluenceLinks,
     };
-
-    if (options?.includeSpecOwners === true) {
-      if (callerMode === 'APP') {
-        // Teamwork Graph is user-context only; asApp() cannot call it
-        result.teamworkGraphStatus = 'SKIPPED_APP_MODE';
-      } else {
-        const pageIds = confluenceLinks
-          .map((l) => l.pageId)
-          .filter((id): id is string => typeof id === 'string' && Boolean(id));
-        const confluenceCloudId = resolveConfluenceCloudId(confluenceLinks[0]?.url) ?? cloudId;
-        if (confluenceCloudId && pageIds.length > 0) {
-          const { owners, status: twgStatus } = await fetchSpecOwnersFromTeamworkGraph(
-            api.asUser(),
-            confluenceCloudId,
-            pageIds
-          );
-          result.specOwners = owners;
-          result.teamworkGraphStatus = twgStatus;
-        }
-      }
-    }
 
     return result;
   }

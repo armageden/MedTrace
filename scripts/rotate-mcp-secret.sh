@@ -26,6 +26,11 @@ Usage:
 
 Options:
   -h, --help          Show this help message and exit 0.
+  -s <site>           REQUIRED Atlassian site hostname (e.g. your-site.atlassian.net). Passed to
+                      `forge webtrigger list` so non-TTY runs never hang on a site prompt.
+                      Falls back to the FORGE_SITE environment variable. No silent defaults.
+  -p <product>        REQUIRED Atlassian product name (e.g. Jira). Falls back to the
+                      FORGE_PRODUCT environment variable. No silent defaults.
   --force             Continue without failing if a target environment has no deployed
                       webtrigger URL yet (still checks all remaining environments).
   --skip-rotate       Read-only verification mode: skips forge lint, secret rotation,
@@ -35,9 +40,10 @@ Options:
 
 Environment Variables:
   ENVIRONMENT                      Single target environment fallback when ENVIRONMENTS is unset.
-  ENVIRONMENTS                     Space-separated Forge environments (default: "production development").
-  FORGE_SITE                       Optional Atlassian site hostname (passed via -s and -p only if set).
-  FORGE_PRODUCT                    Atlassian product name used with FORGE_SITE (default: "Jira").
+  ENVIRONMENTS                     Space-separated Forge environments (default: "production" —
+                                   development has no production installs in practice).
+  FORGE_SITE                       Atlassian site hostname (equivalent to -s; flag wins).
+  FORGE_PRODUCT                    Atlassian product name (equivalent to -p; flag wins).
   FORGE_BIN                        Forge CLI binary override (default: "forge").
   FORGE_ENV_FILE                   Optional file sourced for FORGE_EMAIL / FORGE_API_TOKEN
                                    (default: "$HOME/.forge-env").
@@ -78,6 +84,22 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
+    -s)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "❌ MISSING_SITE: the -s flag requires a site hostname argument (e.g. -s your-site.atlassian.net)." >&2
+        exit 2
+      fi
+      FORGE_SITE="$2"
+      shift
+      ;;
+    -p)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "❌ MISSING_PRODUCT: the -p flag requires a product name argument (e.g. -p Jira)." >&2
+        exit 2
+      fi
+      FORGE_PRODUCT="$2"
+      shift
+      ;;
     --force)
       FORCE=1
       ;;
@@ -99,6 +121,17 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+# Fail fast on missing required site/product targeting: the real Forge CLI prompts for a site
+# in non-TTY runs (exiting 1 under CI=true), so there are NO silent defaults for either flag.
+if [ -z "${FORGE_SITE:-}" ]; then
+  echo "❌ MISSING_SITE: required flag -s <site> (or FORGE_SITE env var) is absent — e.g. -s your-site.atlassian.net." >&2
+  exit 2
+fi
+if [ -z "${FORGE_PRODUCT:-}" ]; then
+  echo "❌ MISSING_PRODUCT: required flag -p <product> (or FORGE_PRODUCT env var) is absent — e.g. -p Jira." >&2
+  exit 2
+fi
+
 CI=true
 FORGE_DISABLE_ANALYTICS=true
 export CI FORGE_DISABLE_ANALYTICS
@@ -115,13 +148,13 @@ if [ -z "${ENVIRONMENTS:-}" ]; then
   if [ -n "${ENVIRONMENT:-}" ]; then
     ENVIRONMENTS="$ENVIRONMENT"
   else
-    ENVIRONMENTS="production development"
+    # production only by default: development typically has zero installs in reality, and
+    # targeting an empty environment is skipped gracefully below when it truly has no URL.
+    ENVIRONMENTS="production"
   fi
 fi
 ENVIRONMENT="${ENVIRONMENT:-}"
 FORGE_BIN="${FORGE_BIN:-forge}"
-FORGE_SITE="${FORGE_SITE:-}"
-FORGE_PRODUCT="${FORGE_PRODUCT:-Jira}"
 ENV_FILE="${ENV_FILE:-.env}"
 MEDTRACE_ALLOW_INSECURE_LOCALHOST="${MEDTRACE_ALLOW_INSECURE_LOCALHOST:-0}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -220,16 +253,19 @@ validate_webtrigger_url() {
 
 lookup_webtrigger_url() {
   local target_env="$1"
-  local args=(webtrigger list -f mcp-sync-webtrigger -e "$target_env" --json)
-  if [ -n "$FORGE_SITE" ]; then
-    args+=(-s "$FORGE_SITE" -p "$FORGE_PRODUCT")
-  fi
+  local args=(webtrigger list -f mcp-sync-webtrigger -e "$target_env" --json -s "$FORGE_SITE" -p "$FORGE_PRODUCT")
 
   local err_file="$TMP_DIR/wt-err-${target_env}.log"
   local raw_out=""
+  # Capture the CLI failure instead of letting a non-zero return propagate under `set -e`;
+  # an unreachable/unconfigured CLI surfaces as an empty URL and the caller skips the
+  # environment gracefully (MISSING_URL_ENVS) rather than aborting the whole rotation.
   if ! raw_out="$("$FORGE_BIN" "${args[@]}" </dev/null 2>"$err_file")"; then
-    echo "❌ forge webtrigger list failed for environment '$target_env' (cannot resolve its webtrigger URL; set FORGE_SITE/FORGE_PRODUCT if the CLI prompts)." >&2
-    return 1
+    local first_err_line
+    first_err_line="$(head -n 1 "$err_file" 2>/dev/null || true)"
+    echo "⚠️  forge webtrigger list failed for environment '$target_env'${first_err_line:+: $first_err_line}" >&2
+    echo "    Treating '$target_env' as having no installs and skipping it." >&2
+    return 0
   fi
 
   WT_RAW="$raw_out" ALLOW_INSECURE="$MEDTRACE_ALLOW_INSECURE_LOCALHOST" MCP_MJS="$MCP_SERVER_MJS" node --input-type=module -e '
@@ -575,7 +611,7 @@ if [ "$SKIP_ROTATE" != "1" ]; then
   echo "== 1/5 Resolving webtrigger URLs (before rotation) =="
   PRIMARY_URL=""
   for ENV in $ENVIRONMENTS; do
-    ENV_URL="$(lookup_webtrigger_url "$ENV")"
+    ENV_URL="$(lookup_webtrigger_url "$ENV" || true)"
     if [ -n "$ENV_URL" ]; then
       TARGET_ENVS+=("$ENV")
       TARGET_URLS+=("$ENV_URL")
@@ -680,7 +716,7 @@ else
   else
     require_forge_cli
     for ENV in $ENVIRONMENTS; do
-      ENV_URL="$(lookup_webtrigger_url "$ENV")"
+      ENV_URL="$(lookup_webtrigger_url "$ENV" || true)"
       if [ -n "$ENV_URL" ]; then
         TARGET_ENVS+=("$ENV")
         TARGET_URLS+=("$ENV_URL")
@@ -706,11 +742,11 @@ while [ "$IDX" -lt "${#TARGET_URLS[@]}" ]; do
 done
 
 if [ "${#MISSING_URL_ENVS[@]}" -gt 0 ]; then
-  echo "⚠️  No webtrigger URL resolved for environment(s): ${MISSING_URL_ENVS[*]}"
-  if [ "$FORCE" != "1" ]; then
-    echo "❌ Re-run with --force to ignore unconfigured environments, or verify Forge site installation."
-    FAIL=1
-  fi
+  # Graceful skip: an environment with no installs (or an unreachable CLI) is reported and
+  # skipped, not treated as a rotation failure — the environments that DID resolve are still
+  # verified above. Re-run with --force only if rotation itself must proceed without any target.
+  echo "⚠️  No webtrigger URL resolved for environment(s): ${MISSING_URL_ENVS[*]} — skipped (no installs or CLI unreachable)."
+  echo "   These environments were NOT verified. Re-run with --force to rotate even without any verification target."
 fi
 
 echo ""

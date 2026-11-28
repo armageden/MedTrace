@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow,
+  ReactFlowProvider,
   Background,
   Controls,
   MiniMap,
@@ -8,6 +9,7 @@ import {
   Edge,
   NodeTypes,
   MarkerType,
+  useReactFlow,
   useViewport,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
@@ -44,10 +46,31 @@ const STAGE_COLUMNS = [
   { key: 'signature', label: '5. ELECTRONIC ATTESTATION', x: 1210, width: 220 },
 ] as const;
 
+/**
+ * Resolves a design token to a concrete color string for SVG-based ReactFlow layers
+ * (MiniMap node fills, Background pattern strokes) that cannot rely on `var()` in
+ * presentation attributes. Falls back to the legacy light-theme hex when the token is
+ * unavailable (jsdom, SSR, or a theming engine that did not substitute the variable).
+ */
+function resolveTokenColor(varName: string, fallback: string): string {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return fallback;
+  }
+  try {
+    const raw = window
+      .getComputedStyle(document.documentElement)
+      .getPropertyValue(varName)
+      .trim();
+    return raw && !raw.startsWith('var(') ? raw : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function minimapNodeColor(node: Node): string {
-  if (node.type === 'hazard') return '#de350b';
-  if (node.type === 'test') return '#ff8b00';
-  return '#0052cc';
+  if (node.type === 'hazard') return resolveTokenColor('--mt-danger-bold', '#de350b');
+  if (node.type === 'test') return resolveTokenColor('--mt-warning-bold', '#ff8b00');
+  return resolveTokenColor('--mt-brand-bg', '#0052cc');
 }
 
 function getPrefersReducedMotion(): boolean {
@@ -138,6 +161,32 @@ const StageHeaderOverlay: React.FC = () => {
       })}
     </div>
   );
+};
+
+/**
+ * Re-runs `fitView` whenever the rendered node count changes after mount. ReactFlow's
+ * declarative `fitView` prop only runs on the initial mount, so a suite growing from
+ * 1 link to N links (e.g. a live sync completing) would otherwise stay zoomed on the
+ * first row and clip the rest of the graph.
+ */
+const FitViewOnNodeCountChange: React.FC<{ nodeCount: number }> = ({ nodeCount }) => {
+  const { fitView } = useReactFlow();
+  const prevCountRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const prevCount = prevCountRef.current;
+    prevCountRef.current = nodeCount;
+    if (prevCount === null || prevCount === nodeCount) {
+      return undefined;
+    }
+    // Defer until ReactFlow has measured the new nodes' dimensions.
+    const timer = window.setTimeout(() => {
+      void fitView({ padding: 0.1 });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [nodeCount, fitView]);
+
+  return null;
 };
 
 export const LineageGraph: React.FC<LineageGraphProps> = ({
@@ -277,6 +326,7 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
   }, [summary, handleActivateRefs, prefersReducedMotion]);
 
   return (
+    <ReactFlowProvider>
     <div
       style={{
         height: compact ? '380px' : 'calc(100vh - 230px)',
@@ -288,6 +338,7 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
         border: '1px solid var(--mt-border-subtle, #ebecf0)',
       }}
     >
+      <FitViewOnNodeCountChange nodeCount={nodes.length} />
       {isPopoverOpen && ambiguousRefs && (
         <>
           <div
@@ -363,11 +414,12 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
         nodesDraggable={false}
         nodesConnectable={false}
         fitView
+        minZoom={0.2}
         onNodeClick={handleNodeClick}
         onEdgeClick={handleEdgeClick}
       >
         <StageHeaderOverlay />
-        <Background color="#dfe1e6" gap={20} size={1} />
+        <Background color={resolveTokenColor('--mt-border', '#dfe1e6')} gap={20} size={1} />
         <Controls />
         {!compact && <MiniMap nodeColor={minimapNodeColor} style={{ height: 100, width: 140 }} />}
       </ReactFlow>
@@ -396,5 +448,6 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
           </div>
         )}
     </div>
+    </ReactFlowProvider>
   );
 };

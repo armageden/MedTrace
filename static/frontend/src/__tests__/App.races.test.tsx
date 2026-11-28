@@ -15,6 +15,8 @@ vi.mock('@xyflow/react', () => ({
   ReactFlow: ({ children }: { children?: React.ReactNode }) => (
     <div data-testid="mock-react-flow">{children}</div>
   ),
+  ReactFlowProvider: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+  useReactFlow: () => ({ fitView: vi.fn() }),
   Background: () => null,
   Controls: () => null,
   MiniMap: () => null,
@@ -203,6 +205,9 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
     await waitFor(() => {
       expect(screen.getByText('PumpGuard Live')).toBeInTheDocument();
     });
+    // getForgeContext resolved null outside Forge: header must show the neutral fallback
+    // instead of assuming "Jira Project View".
+    expect(screen.getByText(/Atlassian surface context unavailable/i)).toBeInTheDocument();
     expect(mockedEnableForgeTheme).toHaveBeenCalledTimes(1);
   });
 
@@ -339,7 +344,9 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
       if (key === 'getComplianceSuite') {
         suiteCalls += 1;
         if (failAuth && suiteCalls > 1) {
-          throw new Error('401 authentication expired');
+          // Structured auth marker: bare "401 authentication expired" prose no longer
+          // counts as auth-like now that App matches structured markers only.
+          throw new Error('HTTP 401: authentication expired');
         }
         return suite;
       }
@@ -367,6 +374,61 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
       failAuth = false;
       await user.click(screen.getByRole('button', { name: 'Refresh Now' }));
       await waitFor(() => expect(suiteCalls).toBe(3));
+
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+      expect(suiteCalls).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps polling on permission errors but pauses only on structured consent markers', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const suite = makeSuite();
+    let suiteCalls = 0;
+    let pollError: string | null = null;
+
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') {
+        suiteCalls += 1;
+        if (suiteCalls > 1 && pollError) {
+          throw new Error(pollError);
+        }
+        return suite;
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    try {
+      cleanup();
+      render(<App />);
+      await screen.findByText('PumpGuard Live');
+      expect(suiteCalls).toBe(1);
+
+      // Permission prose without a structured marker is NOT auth-like: no pause notice
+      // and the 30s poller keeps running instead of silently halting.
+      pollError = 'Forbidden: requires Jira site administrator (ADMINISTER) authorization.';
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+      expect(suiteCalls).toBe(2);
+      expect(screen.queryByText(/Live refresh paused/i)).not.toBeInTheDocument();
+
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+      expect(suiteCalls).toBe(3);
+
+      // A structured consent marker pauses the poller once with a resume path.
+      pollError = 'USER_CONSENT_REQUIRED: 401 atlassian-token-service-key';
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+      expect(await screen.findByRole('status')).toHaveTextContent(/Live refresh paused/i);
+      expect(suiteCalls).toBe(4);
 
       await act(async () => {
         vi.advanceTimersByTime(30000);
@@ -716,7 +778,10 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
       />
     );
 
-    expect(screen.getByText('1 Unsigned / Invalid')).toBeInTheDocument();
+    // The fixture signature carries artifactSha256 metadata with isValid=false, so the
+    // per-link predicate classifies it as drift ("1 Drifted") instead of the old
+    // backend-delta math ("1 Unsigned / Invalid").
+    expect(screen.getByText('1 Drifted')).toBeInTheDocument();
     expect(screen.queryByText('All Valid')).not.toBeInTheDocument();
   });
 
@@ -1119,6 +1184,7 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
           spaceId: '555',
           pageId: '987',
           pageTitle: 'SRS MedTrace Live Proof MED',
+          pageUrl: 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=987',
           hazardIssueKey: 'MED-101',
           workIssueKey: 'MED-103',
           testIssueKey: 'MED-102',
@@ -1145,6 +1211,16 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
     });
     expect(await screen.findByText(/Created live proof chain: Confluence page 987/i)).toBeInTheDocument();
     expect(screen.getByText(/record HTTPS test evidence and sign off/i)).toBeInTheDocument();
+
+    // The judge's next physical action is editing that page, so the notice must link to it.
+    const pageLink = await screen.findByRole('link', { name: /Open Confluence page 987/i });
+    expect(pageLink).toHaveAttribute(
+      'href',
+      'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=987'
+    );
+    expect(pageLink).toHaveAttribute('target', '_blank');
+    expect(pageLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(pageLink).toHaveTextContent('SRS MedTrace Live Proof MED');
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
   });
 
@@ -1256,5 +1332,300 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
     expect(notice).toHaveTextContent(
       /Live sync scanned 3 Jira issue\(s\) and 2 Confluence page\(s\): 1 trace link\(s\) active/i
     );
+  });
+
+  it('shows a non-overwrite demo-load confirm for fresh uninitialized LIVE and keeps overwrite copy + confirmOverwriteLive for initialized LIVE', async () => {
+    const user = userEvent.setup();
+    const uninitializedLive = makeSuite({
+      projectName: 'Fresh Live Workspace',
+      datasetMode: 'LIVE',
+      initialized: false,
+      totalHazards: 0,
+      classCCount: 0,
+      verifiedPercentage: 0,
+      releaseBlocked: true,
+      blockingReasons: ['Run Sync Live Atlassian to scan Jira & Confluence artifacts.'],
+      traceLinks: [],
+    });
+    const demoSuite = makeSuite({ datasetMode: 'DEMO' });
+
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return uninitializedLive;
+      if (key === 'seedDemoSuite') {
+        return {
+          success: true,
+          confluenceEnabled: true,
+          summary: demoSuite,
+          message: 'Seeded demo suite',
+        };
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    // Fresh install: zero-data LIVE must NOT claim overwrite or admin requirements
+    cleanup();
+    render(<App />);
+    await screen.findByText('Fresh Live Workspace');
+
+    await user.click(screen.getByRole('button', { name: /Seed Demo Suite/i }));
+    const freshDialog = await screen.findByRole('alertdialog');
+    expect(freshDialog).toHaveTextContent(/Load the Demo Dataset into This Workspace/i);
+    expect(freshDialog).toHaveTextContent(/loads the demo dataset/i);
+    expect(freshDialog).not.toHaveTextContent(/Destructive Dataset Overwrite Warning/i);
+    expect(freshDialog).not.toHaveTextContent(/Overwrite Initialized LIVE Data/i);
+    expect(freshDialog).not.toHaveTextContent(/ADMINISTER/i);
+    expect(mockedInvokeResolver).not.toHaveBeenCalledWith('seedDemoSuite', expect.anything());
+
+    await user.click(within(freshDialog).getByRole('button', { name: 'Load Demo Dataset' }));
+    await waitFor(() => {
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('seedDemoSuite', undefined);
+      expect(screen.getByText('DEMO DATASET — MODELED RECORDS')).toBeInTheDocument();
+    });
+
+    // Initialized LIVE: identical overwrite copy and confirmOverwriteLive: true as before
+    const initializedLive = makeSuite({ datasetMode: 'LIVE' });
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return initializedLive;
+      if (key === 'seedDemoSuite') {
+        return {
+          success: true,
+          confluenceEnabled: true,
+          summary: demoSuite,
+          message: 'Seeded demo suite',
+        };
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+    await screen.findByText(/LIVE ATLASSIAN SNAPSHOT/i);
+
+    await user.click(screen.getByRole('button', { name: /Seed Demo Suite/i }));
+    const overwriteDialog = await screen.findByRole('alertdialog');
+    expect(overwriteDialog).toHaveTextContent(/Overwrite Initialized LIVE Data with DEMO Suite/i);
+    expect(overwriteDialog).toHaveTextContent(/ADMINISTER/);
+
+    await user.click(
+      within(overwriteDialog).getByRole('button', { name: /Confirm Overwrite & Seed Demo/i })
+    );
+    await waitFor(() => {
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('seedDemoSuite', {
+        confirmOverwriteLive: true,
+      });
+    });
+  });
+
+  it('gates a DEMO reseed that would discard recorded links behind ConfirmSeedModal and proceeds only on confirm', async () => {
+    const user = userEvent.setup();
+    const demoSuite = makeSuite({ datasetMode: 'DEMO' });
+
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return demoSuite;
+      if (key === 'seedDemoSuite') {
+        return {
+          success: true,
+          confluenceEnabled: true,
+          summary: demoSuite,
+          message: 'Seeded demo suite',
+        };
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+    await screen.findByText('DEMO DATASET — MODELED RECORDS');
+
+    await user.click(screen.getByRole('button', { name: /Seed Demo Suite/i }));
+
+    // An initialized DEMO suite with recorded links must show the (revived) DEMO branch
+    // of the modal instead of wiping the recorded links on a single misclick.
+    const demoDialog = await screen.findByRole('alertdialog');
+    expect(demoDialog).toHaveTextContent(/Reset Active DEMO Compliance Suite/i);
+    expect(demoDialog).toHaveTextContent(/baseline demonstration dataset/i);
+    expect(mockedInvokeResolver).not.toHaveBeenCalledWith('seedDemoSuite', expect.anything());
+
+    await user.click(within(demoDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(mockedInvokeResolver).not.toHaveBeenCalledWith('seedDemoSuite', expect.anything());
+
+    // Reseed proceeds only after explicit confirmation, with no confirmOverwriteLive payload.
+    await user.click(screen.getByRole('button', { name: /Seed Demo Suite/i }));
+    const reopened = await screen.findByRole('alertdialog');
+    await user.click(
+      within(reopened).getByRole('button', { name: /Confirm Overwrite & Seed Demo/i })
+    );
+
+    await waitFor(() => {
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('seedDemoSuite', undefined);
+    });
+    expect(await screen.findByText('DEMO DATASET — MODELED RECORDS')).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('seeds an empty uninitialized DEMO suite directly without a confirmation dialog', async () => {
+    const user = userEvent.setup();
+    const emptyDemo = makeSuite({
+      projectName: 'Empty Demo Workspace',
+      datasetMode: 'DEMO',
+      initialized: false,
+      totalHazards: 0,
+      classCCount: 0,
+      verifiedPercentage: 0,
+      releaseBlocked: true,
+      blockingReasons: ['No artifacts synced yet.'],
+      traceLinks: [],
+    });
+    const seededSuite = makeSuite({ datasetMode: 'DEMO' });
+
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return emptyDemo;
+      if (key === 'seedDemoSuite') {
+        return {
+          success: true,
+          confluenceEnabled: true,
+          summary: seededSuite,
+          message: 'Seeded demo suite',
+        };
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+    await screen.findByText('Empty Demo Workspace');
+
+    // First seed into an empty, uninitialized suite runs immediately: nothing to lose.
+    await user.click(screen.getByRole('button', { name: /Seed Demo Suite/i }));
+    await waitFor(() => {
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('seedDemoSuite', undefined);
+    });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(await screen.findByText('DEMO DATASET — MODELED RECORDS')).toBeInTheDocument();
+  });
+
+  it('renders Confluence consent guidance with Jira entry point for auth-like initial load failure on Confluence surfaces', async () => {
+    mockedGetForgeContext.mockResolvedValue(
+      makeFullContext({ type: 'confluence:globalPage', space: { id: '555' } })
+    );
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') {
+        throw new Error('USER_CONSENT_REQUIRED: 401 atlassian-token-service-key');
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+
+    // Honest raw error copy is still shown, fail-closed
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Live compliance suite could not be loaded/i);
+    expect(alert).toHaveTextContent(/USER_CONSENT_REQUIRED/);
+
+    const guidance = await screen.findByRole('note', { name: 'Confluence consent guidance' });
+    expect(guidance).toHaveTextContent(/Forge storage for Confluence could not be reached/i);
+    expect(guidance).toHaveTextContent(/Open MedTrace from a Jira project page/i);
+    expect(guidance).toHaveTextContent(/Apps/);
+
+    expect(screen.getByRole('button', { name: /Retry Live Load/i })).toBeInTheDocument();
+    expect(mockedInvokeResolver).not.toHaveBeenCalledWith('seedDemoSuite', expect.anything());
+  });
+
+  it('keeps the honest auth-failure copy on Jira surfaces without Confluence guidance', async () => {
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') {
+        throw new Error('USER_CONSENT_REQUIRED: 401 atlassian-token-service-key');
+      }
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Live compliance suite could not be loaded/i);
+    expect(alert).toHaveTextContent(/USER_CONSENT_REQUIRED/);
+    expect(screen.getByRole('button', { name: /Retry Live Load/i })).toBeInTheDocument();
+
+    // Give the (Jira) context resolution a moment; no Confluence note must ever appear
+    await waitFor(() => {
+      expect(screen.queryByRole('note', { name: 'Confluence consent guidance' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('gates DEMO-mode Sync Live Atlassian behind a demo-reset confirm and syncs directly in LIVE mode', async () => {
+    const user = userEvent.setup();
+    const demoSuite = makeSuite({ datasetMode: 'DEMO' });
+    const liveSuite = makeSuite({ datasetMode: 'LIVE' });
+    const syncResponse = {
+      success: true,
+      datasetMode: 'LIVE' as const,
+      jiraIssuesScanned: 3,
+      confluencePagesScanned: 1,
+      linkedPairsFound: 1,
+      driftDetectedCount: 0,
+      truncated: false,
+      warnings: [],
+      summary: liveSuite,
+    };
+
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return demoSuite;
+      if (key === 'syncLiveSuite') return syncResponse;
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    // DEMO mode: sync must first explain the demo-reset risk
+    cleanup();
+    render(<App />);
+    await screen.findByText('DEMO DATASET — MODELED RECORDS');
+
+    await user.click(screen.getByRole('button', { name: /Sync Live Atlassian/i }));
+    const demoDialog = await screen.findByRole('alertdialog');
+    expect(demoDialog).toHaveTextContent(/Sync Live Atlassian While in DEMO Mode/i);
+    expect(demoDialog).toHaveTextContent(/can reset the demo dataset/i);
+    expect(mockedInvokeResolver).not.toHaveBeenCalledWith('syncLiveSuite', expect.anything());
+
+    await user.click(within(demoDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(mockedInvokeResolver).not.toHaveBeenCalledWith('syncLiveSuite', expect.anything());
+
+    await user.click(screen.getByRole('button', { name: /Sync Live Atlassian/i }));
+    const reopened = await screen.findByRole('alertdialog');
+    await user.click(within(reopened).getByRole('button', { name: /Confirm & Sync Live Data/i }));
+
+    await waitFor(() => {
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('syncLiveSuite', { projectKey: 'MED' });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    });
+
+    // LIVE mode: no extra dialog, sync runs directly
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return liveSuite;
+      if (key === 'syncLiveSuite') return syncResponse;
+      if (key === 'queryGraphContext') return null;
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+    await screen.findByText(/LIVE ATLASSIAN SNAPSHOT/i);
+
+    await user.click(screen.getByRole('button', { name: /Sync Live Atlassian/i }));
+    await waitFor(() => {
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('syncLiveSuite', { projectKey: 'MED' });
+    });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
   });
 });

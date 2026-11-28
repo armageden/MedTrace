@@ -32,7 +32,7 @@
     "@forge/resolver": "^1.6.0"
   },
   "devDependencies": {
-    "@forge/manifest": "^13.8.0",
+    "@forge/manifest": "^13.9.1",
     "@types/node": "^22.0.0",
     "typescript": "^5.4.0"
   },

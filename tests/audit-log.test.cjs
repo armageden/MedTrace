@@ -239,6 +239,60 @@ test.describe('AuditLogService & AuditStorageAdapters - Monotonicity, Batching &
     });
   });
 
+  test.it('refuses to extend the audit chain when a tail probe hits a corrupt entry above head; corrupt entries below head only break window verification', async () => {
+    // Corrupt entry ABOVE the stored head (head lags at 2, corrupt entry at seq 3): the forward
+    // tail probe recomputes the entry hash and fails closed, so appends AND reads are refused.
+    const entries = buildValidEntries(3);
+    const laggedSeed = seedEntriesIntoKvs(entries, 2);
+    laggedSeed['medtrace:audit:entry:3'] = {
+      ...laggedSeed['medtrace:audit:entry:3'],
+      details: { ...laggedSeed['medtrace:audit:entry:3'].details, tampered: true },
+    };
+    const laggedMock = createMockAuditKvs(laggedSeed);
+
+    await withMockedKvs(laggedMock, async () => {
+      await assert.rejects(
+        () =>
+          AuditLogService.append({
+            actorAccountId: 'acc-9',
+            action: 'SYNC_LIVE',
+            targetKey: 'MED-X',
+            details: {},
+            authMethod: 'FORGE_USER_SESSION',
+          }),
+        /Refusing to extend the audit chain/
+      );
+      await assert.rejects(() => AuditLogService.getHead(), /Refusing to extend the audit chain/);
+      await assert.rejects(() => AuditLogService.getAuditLog(10), /Refusing to extend the audit chain/);
+    });
+
+    // Corrupt entry BELOW the stored head (head at 3, corrupt seq 2): the tail probe starts past
+    // the head, so reads and appends keep working while window verification reports brokenAtSeq.
+    const belowSeed = seedEntriesIntoKvs(entries, 3);
+    belowSeed['medtrace:audit:entry:2'] = {
+      ...belowSeed['medtrace:audit:entry:2'],
+      details: { ...belowSeed['medtrace:audit:entry:2'].details, tampered: true },
+    };
+    const belowMock = createMockAuditKvs(belowSeed);
+
+    await withMockedKvs(belowMock, async () => {
+      const page = await AuditLogService.getAuditLog(10);
+      assert.strictEqual(page.length, 3);
+      assert.ok(page.chainIntegrity);
+      assert.strictEqual(page.chainIntegrity.valid, false);
+      assert.strictEqual(page.chainIntegrity.brokenAtSeq, 2);
+      assert.strictEqual(page.chainIntegrity.verifiedThroughSeq, 1);
+      const appended = await AuditLogService.append({
+        actorAccountId: 'acc-9',
+        action: 'SYNC_LIVE',
+        targetKey: 'MED-X',
+        details: {},
+        authMethod: 'FORGE_USER_SESSION',
+      });
+      assert.strictEqual(appended.seq, 4);
+    });
+  });
+
   test.it('verifyAuditChain on 35 entries uses <= 3 batchGet calls + 1 head get and detects all tamper/corruption modes', async () => {
     const entries = buildValidEntries(35);
     const seed = seedEntriesIntoKvs(entries, 35);
@@ -626,6 +680,7 @@ test.describe('AuditLogService & AuditStorageAdapters - Monotonicity, Batching &
         windowEntryCount: 15,
         truncated: true,
         nextFromSeq: 16,
+        scanCapped: true,
       });
 
       const w2 = await AuditLogService.verifyAuditChain({
@@ -642,6 +697,7 @@ test.describe('AuditLogService & AuditStorageAdapters - Monotonicity, Batching &
         windowEntryCount: 15,
         truncated: true,
         nextFromSeq: 31,
+        scanCapped: true,
       });
 
       const w3 = await AuditLogService.verifyAuditChain({

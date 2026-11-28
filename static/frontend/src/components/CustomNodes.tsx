@@ -2,7 +2,7 @@ import React from 'react';
 import { Handle, Node, NodeProps, Position } from '@xyflow/react';
 import { ShieldAlert, FileText, AlertOctagon, Lock, Unlock, GitPullRequest, Activity } from 'lucide-react';
 import { IsoHazard, ConfluenceSpec, JiraWorkItem, VerificationTest, Part11Signature } from '../types';
-import { hasPriorSignature } from '../utils';
+import { getSignatureBadgeState, hasPriorSignature } from '../utils';
 
 export interface FlowLinkRef {
   id: string;
@@ -52,8 +52,8 @@ const SharedCountBadge: React.FC<{ count: number }> = ({ count }) => {
         fontWeight: 800,
         padding: '1px 5px',
         borderRadius: 10,
-        background: '#eae6ff',
-        color: '#403294',
+        background: 'var(--mt-brand-subtle-bg, #deebff)',
+        color: 'var(--mt-brand-text, #0052cc)',
       }}
       title={`Shared across ${count} trace links — click to choose a link`}
     >
@@ -266,8 +266,14 @@ const WorkNodeInner: React.FC<NodeProps<Node<FlowNodePayload<JiraWorkItem>>>> = 
               fontWeight: 700,
               padding: '2px 6px',
               borderRadius: 4,
-              background: work.status === 'Done' ? 'var(--mt-success-bg, #e3fcef)' : '#eae6ff',
-              color: work.status === 'Done' ? 'var(--mt-success-text, #006644)' : '#403294',
+              background:
+                work.status === 'Done'
+                  ? 'var(--mt-success-bg, #e3fcef)'
+                  : 'var(--mt-brand-subtle-bg, #deebff)',
+              color:
+                work.status === 'Done'
+                  ? 'var(--mt-success-text, #006644)'
+                  : 'var(--mt-brand-text, #0052cc)',
             }}
           >
             {work.status}
@@ -365,12 +371,19 @@ TestNode.displayName = 'TestNode';
 const SignatureNodeInner: React.FC<NodeProps<Node<FlowNodePayload<Part11Signature>>>> = ({ data, selected }) => {
   const sig = data.item;
   const signerLabel = sig.signedBy || 'Unsigned';
+  const hasPriorSignOff = hasPriorSignature(sig);
+  // Keep the accessible state in sync with the visual badge below (SIGNED / INVALIDATED / UNSIGNED).
+  const attestationStateLabel = sig.isValid
+    ? `Signed by ${sig.signedBy || 'unknown signer'}`
+    : hasPriorSignOff
+      ? `Invalidated (signature drift)${sig.signedBy ? ` — signed by ${sig.signedBy}` : ''}`
+      : 'Unsigned (awaiting sign-off)';
 
   return (
     <div
       role="button"
       tabIndex={0}
-      aria-label={`Electronic Attestation: ${sig.isValid ? 'Signed' : 'Invalidated'} by ${signerLabel}`}
+      aria-label={`Electronic Attestation: ${attestationStateLabel}`}
       onKeyDown={(e) => handleNodeKeyDown(e, data)}
       style={{
         padding: '12px 14px',
@@ -403,22 +416,21 @@ const SignatureNodeInner: React.FC<NodeProps<Node<FlowNodePayload<Part11Signatur
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           <SharedCountBadge count={data.linkRefs.length} />
           {(() => {
-            const hasPriorSignOff = hasPriorSignature(sig);
-            const badgeBg = sig.isValid
-              ? 'var(--mt-success-bg, #e3fcef)'
-              : hasPriorSignOff
-                ? 'var(--mt-danger-bg, #ffebe6)'
-                : 'var(--mt-warning-bg, #fffae6)';
-            const badgeColor = sig.isValid
-              ? 'var(--mt-success-text, #006644)'
-              : hasPriorSignOff
-                ? 'var(--mt-danger-text, #bf2600)'
-                : 'var(--mt-warning-text, #974f0c)';
-            const badgeLabel = sig.isValid
-              ? 'SIGNED'
-              : hasPriorSignOff
-                ? 'INVALIDATED'
-                : 'UNSIGNED';
+            const badgeState = getSignatureBadgeState(sig);
+            const badgeBg =
+              badgeState === 'valid'
+                ? 'var(--mt-success-bg, #e3fcef)'
+                : badgeState === 'invalidated'
+                  ? 'var(--mt-danger-bg, #ffebe6)'
+                  : 'var(--mt-warning-bg, #fffae6)';
+            const badgeColor =
+              badgeState === 'valid'
+                ? 'var(--mt-success-text, #006644)'
+                : badgeState === 'invalidated'
+                  ? 'var(--mt-danger-text, #bf2600)'
+                  : 'var(--mt-warning-text, #974f0c)';
+            const badgeLabel =
+              badgeState === 'valid' ? 'SIGNED' : badgeState === 'invalidated' ? 'INVALIDATED' : 'UNSIGNED';
             return (
               <span
                 style={{

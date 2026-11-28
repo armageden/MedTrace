@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { FullContext } from '@forge/bridge';
 import { enableForgeTheme, getForgeContext, invokeResolver } from './bridge';
-import { getErrorMessage, isPlainRecord } from './utils';
+import { getErrorMessage, getSafeHttpsUrl, isPlainRecord, linkMatchesIssueKey } from './utils';
 import {
   BlastRadiusReport,
   ComplianceSummary,
@@ -19,7 +19,8 @@ import { FdaExportModal } from './components/FdaExportModal';
 import { TransitionModal } from './components/TransitionModal';
 import { AuditLogModal } from './components/AuditLogModal';
 import { ConfirmSeedModal } from './components/ConfirmSeedModal';
-import { ShieldCheck } from 'lucide-react';
+import { ConfirmSyncLiveModal } from './components/ConfirmSyncLiveModal';
+import { ExternalLink, ShieldCheck } from 'lucide-react';
 
 const DEFAULT_PANEL_CONTEXT: ForgePanelContext = {
   extensionType: '',
@@ -116,6 +117,32 @@ function parseForgeContext(raw: FullContext | null): ForgePanelContext {
   };
 }
 
+/**
+ * Cheap stability check for background poll responses: instead of JSON.stringify
+ * (key-order sensitive and expensive on large suites), compare the audit watermark
+ * fields that change whenever the suite actually changes.
+ */
+function isSameSuiteSnapshot(prev: ComplianceSummary, next: ComplianceSummary): boolean {
+  return (
+    prev.lastAuditTimestamp === next.lastAuditTimestamp &&
+    (prev.auditEntryCount ?? -1) === (next.auditEntryCount ?? -1) &&
+    prev.traceLinks.length === next.traceLinks.length
+  );
+}
+
+/**
+ * Structured auth/consent error markers only. Bare substrings like "auth", "token",
+ * "session", "expired", "401", or "403" false-positived on permission failures (e.g.
+ * "Forbidden: requires Jira site administrator (ADMINISTER) authorization." or an
+ * "(HTTP 403)" status) and wrongly paused the background poller; HTTP 403 is a
+ * permission error, not an auth or consent failure, so it is intentionally absent
+ * while the authentication failure "HTTP 401" stays matched. The Confluence consent
+ * flow's backend signal is USER_CONSENT_REQUIRED, and snake-case tokens may carry
+ * suffixes such as _ERR, so tokens get a leading word boundary but no trailing one.
+ */
+const AUTH_LIKE_ERROR_PATTERN =
+  /\b(?:USER_CONSENT_REQUIRED|NEEDS_AUTHENTICATION|UNAUTHORIZED|HTTP 401(?!\d)|consent required)/i;
+
 function getNoticeVisualStyle(kind: UiNotice['kind']): {
   background: string;
   border: string;
@@ -159,6 +186,7 @@ export const App: React.FC = () => {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isAuditLogOpen, setIsAuditLogOpen] = useState(false);
   const [isConfirmSeedOpen, setIsConfirmSeedOpen] = useState(false);
+  const [isConfirmSyncLiveOpen, setIsConfirmSyncLiveOpen] = useState(false);
   const [isSeeding, setIsSeeding] = useState(false);
   const [isSyncingLive, setIsSyncingLive] = useState(false);
   const [isCreatingLiveProof, setIsCreatingLiveProof] = useState(false);
@@ -204,6 +232,11 @@ export const App: React.FC = () => {
       ) {
         return;
       }
+      // Guard the initial path so mashing "Retry Live Load" cannot stack concurrent
+      // hung fetches while one is already in flight.
+      if (mode === 'initial' && initialInFlightRef.current) {
+        return;
+      }
 
       const reqSeq = ++suiteRequestSeqRef.current;
       const mutEpoch = mutationEpochRef.current;
@@ -232,7 +265,7 @@ export const App: React.FC = () => {
           pollPausedRef.current = false;
           if (mode === 'poll') {
             const prev = summaryRef.current;
-            if (!prev || JSON.stringify(prev) !== JSON.stringify(result)) {
+            if (!prev || !isSameSuiteSnapshot(prev, result)) {
               commitSummary(result);
             }
             return;
@@ -272,7 +305,7 @@ export const App: React.FC = () => {
           return;
         }
         const detail = getErrorMessage(err, 'Forge bridge invoke failed');
-        const isAuthLike = /auth|consent|401|403|token|session|expired|unauthor/i.test(detail);
+        const isAuthLike = AUTH_LIKE_ERROR_PATTERN.test(detail);
         if (summaryRef.current === null || isAuthLike) {
           pollPausedRef.current = true;
         }
@@ -302,6 +335,7 @@ export const App: React.FC = () => {
             kind: 'error',
             source: 'load',
             message: `Live compliance suite could not be loaded (${detail}). Nothing is simulated in its place.`,
+            authLike: isAuthLike,
           });
         }
       } finally {
@@ -345,8 +379,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!summary || autoSelectedForContextRef.current || selectedLinkId) return;
     if (panelContext.issueKey) {
-      const match = summary.traceLinks.find(
-        (l) => l.work.key.toUpperCase() === panelContext.issueKey!.toUpperCase()
+      // Mirror the backend issue-gate match (work / hazard / test / re-verification keys)
+      // so Proof Test or hazard issues opened from Jira still select their trace link.
+      const match = summary.traceLinks.find((l) =>
+        linkMatchesIssueKey(l, panelContext.issueKey as string)
       );
       if (match) {
         autoSelectedForContextRef.current = true;
@@ -466,7 +502,14 @@ export const App: React.FC = () => {
 
   const handleSeed = () => {
     if (activeMutationRef.current) return;
-    if (summaryRef.current?.datasetMode === 'LIVE') {
+    const current = summaryRef.current;
+    // LIVE always confirms through the modal (fresh installs get the non-overwrite
+    // "load demo dataset" variant). Any other dataset (DEMO included) must also confirm
+    // whenever reseeding could discard recorded state: an initialized suite or any
+    // recorded trace links. Only a truly empty, uninitialized suite may seed directly.
+    const suiteMayLoseData =
+      current !== null && (current.initialized !== false || current.traceLinks.length > 0);
+    if (current?.datasetMode === 'LIVE' || suiteMayLoseData) {
       setIsConfirmSeedOpen(true);
       return;
     }
@@ -535,7 +578,19 @@ export const App: React.FC = () => {
       },
       formatError: (detail) =>
         `Live Atlassian sync failed (${detail}). Existing state was NOT changed.`,
+      onFinally: () => setIsConfirmSyncLiveOpen(false),
     });
+
+  // In DEMO mode a live sync with 0 matching safety-tagged issues resets the demo dataset
+  // into uninitialized LIVE (documented backend behavior), so gate the button behind a confirm.
+  const requestSyncLive = () => {
+    if (activeMutationRef.current) return;
+    if (summaryRef.current?.datasetMode === 'DEMO') {
+      setIsConfirmSyncLiveOpen(true);
+      return;
+    }
+    void handleSyncLive();
+  };
 
   const handleCreateLiveProof = async (): Promise<boolean> =>
     runSummaryMutation({
@@ -558,6 +613,8 @@ export const App: React.FC = () => {
         const workIssueKey = typeof raw.workIssueKey === 'string' ? raw.workIssueKey : 'unknown work item';
         const testIssueKey = typeof raw.testIssueKey === 'string' ? raw.testIssueKey : 'unknown test';
         const pageId = typeof raw.pageId === 'string' ? raw.pageId : 'unknown page';
+        const pageTitle = typeof raw.pageTitle === 'string' ? raw.pageTitle.trim() : '';
+        const safePageUrl = getSafeHttpsUrl(typeof raw.pageUrl === 'string' ? raw.pageUrl : undefined);
         const warnings = Array.isArray(raw.warnings)
           ? raw.warnings.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
           : [];
@@ -567,6 +624,14 @@ export const App: React.FC = () => {
           message: `Created live proof chain: Confluence page ${pageId}, hazard ${hazardIssueKey}, work ${workIssueKey}, and verification test ${testIssueKey}. Next: record HTTPS test evidence and sign off, then edit the requirement from 5.0 to 5.5 mL/hr.${
             warnings.length > 0 ? ` ${warnings.join(' ')}` : ''
           }`,
+          ...(safePageUrl
+            ? {
+                linkUrl: safePageUrl,
+                linkLabel: pageTitle
+                  ? `Open Confluence page ${pageId}: ${pageTitle}`
+                  : `Open Confluence page ${pageId}`,
+              }
+            : {}),
         });
       },
       formatError: (detail) =>
@@ -590,8 +655,14 @@ export const App: React.FC = () => {
     const mutEpoch = mutationEpochRef.current;
     setIsAnalyzingBlastRadius(true);
     try {
+      // When nothing (valid) is selected, default the trigger to the first link carrying a
+      // violation or signature drift instead of blindly picking traceLinks[0]; verified
+      // suites still fall back to the first link.
       const currentSelected =
         currentSummary.traceLinks.find((l) => l.id === selectedLinkId) ||
+        currentSummary.traceLinks.find(
+          (l) => !l.signature?.isValid || l.complianceState !== 'VERIFIED'
+        ) ||
         currentSummary.traceLinks[0];
       const triggerKey = currentSelected?.spec?.id || currentSelected?.hazard?.key || '';
       const report: unknown = await invokeResolver('analyzeBlastRadius', { triggerKey });
@@ -884,6 +955,27 @@ export const App: React.FC = () => {
             {notice.message}
           </div>
         )}
+        {notice?.authLike && panelContext.isConfluence && (
+          <div
+            role="note"
+            aria-label="Confluence consent guidance"
+            style={{
+              maxWidth: 480,
+              padding: '10px 12px',
+              fontSize: 12,
+              lineHeight: '18px',
+              color: 'var(--mt-text-primary, #172b4d)',
+              background: 'var(--mt-brand-subtle-bg, #deebff)',
+              border: '1px solid var(--mt-border, #dfe1e6)',
+              borderRadius: 8,
+              textAlign: 'left',
+            }}
+          >
+            Forge storage for Confluence could not be reached (consent issue). Open MedTrace from a
+            Jira project page (<strong>Apps → MedTrace IEC 62304</strong>), complete any consent
+            prompt, then retry here.
+          </div>
+        )}
         <button
           type="button"
           onClick={() => {
@@ -914,9 +1006,7 @@ export const App: React.FC = () => {
         activeView={activeView}
         onToggleView={handleToggleView}
         onSeed={handleSeed}
-        onSyncLive={() => {
-          void handleSyncLive();
-        }}
+        onSyncLive={requestSyncLive}
         onCreateLiveProof={() => {
           void handleCreateLiveProof();
         }}
@@ -962,6 +1052,27 @@ export const App: React.FC = () => {
         >
           <span>{notice.message}</span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {notice.linkUrl && (
+              <a
+                href={notice.linkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-btn"
+                style={{
+                  padding: '4px 10px',
+                  border: '1px solid currentColor',
+                  background: 'var(--mt-bg-surface, #ffffff)',
+                  color: 'inherit',
+                  textDecoration: 'none',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+                {notice.linkLabel ?? 'Open link'}
+              </a>
+            )}
             {notice.retryable && (
               <button
                 type="button"
@@ -1000,9 +1111,7 @@ export const App: React.FC = () => {
             summary={summary}
             compact={panelContext.isCompactPanel}
             onSelectTraceLink={setSelectedLinkId}
-            onSyncLive={() => {
-              void handleSyncLive();
-            }}
+            onSyncLive={requestSyncLive}
             onSeedDemo={handleSeed}
             onCreateLiveProof={() => {
               void handleCreateLiveProof();
@@ -1015,9 +1124,7 @@ export const App: React.FC = () => {
           <TraceMatrixTable
             summary={summary}
             onSelectTraceLink={setSelectedLinkId}
-            onSyncLive={() => {
-              void handleSyncLive();
-            }}
+            onSyncLive={requestSyncLive}
             onSeedDemo={handleSeed}
             onCreateLiveProof={() => {
               void handleCreateLiveProof();
@@ -1048,14 +1155,35 @@ export const App: React.FC = () => {
         isOpen={isConfirmSeedOpen}
         currentMode={summary.datasetMode}
         linkCount={summary.traceLinks.length}
+        // Initialized-but-empty LIVE suites must still show the admin-required overwrite copy;
+        // the backend 403s non-admin seeds even when 0 links are synced.
+        suiteInitialized={summary.initialized !== false}
         isSubmitting={isSeeding}
         isBusy={isBusy}
         onConfirm={() => {
-          void executeSeed(true);
+          // Backend only requires confirmOverwriteLive for an initialized LIVE suite (initialized
+          // truthy); fresh-install LIVE never needs it, but keep it when initialized could be set.
+          const liveConfirmRequired =
+            summaryRef.current?.datasetMode === 'LIVE' && summaryRef.current.initialized !== false;
+          void executeSeed(liveConfirmRequired);
         }}
         onCancel={() => {
           if (!activeMutationRef.current) {
             setIsConfirmSeedOpen(false);
+          }
+        }}
+      />
+
+      <ConfirmSyncLiveModal
+        isOpen={isConfirmSyncLiveOpen}
+        isSubmitting={isSyncingLive}
+        isBusy={isBusy}
+        onConfirm={() => {
+          void handleSyncLive();
+        }}
+        onCancel={() => {
+          if (!activeMutationRef.current) {
+            setIsConfirmSyncLiveOpen(false);
           }
         }}
       />

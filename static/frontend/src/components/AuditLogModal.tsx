@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invokeResolver } from '../bridge';
-import { verifyAuditChainBounded } from '../auditVerify';
+import {
+  isAuditChainVerification,
+  isAuditLogEntry,
+  verifyAuditChainBounded,
+} from '../auditVerify';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 import { AuditChainVerification, AuditLogEntry } from '../types';
-import { getErrorMessage } from '../utils';
+import { getErrorMessage, normalizeAuditLogResponse } from '../utils';
 import { X, ShieldCheck, ShieldAlert, RefreshCw, ScrollText } from 'lucide-react';
 
 interface AuditLogModalProps {
@@ -28,6 +32,7 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
 
   const [entries, setEntries] = useState<AuditLogEntry[]>([]);
   const [verification, setVerification] = useState<AuditChainVerification | null>(null);
+  const [scanCapped, setScanCapped] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [hasExhaustedOlder, setHasExhaustedOlder] = useState(false);
@@ -43,12 +48,17 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
     setHasExhaustedOlder(false);
     try {
       const [logRes, verifyRes] = await Promise.all([
-        invokeResolver('getAuditLog', { limit: AUDIT_PAGE_SIZE }),
+        invokeResolver('getAuditLog', {
+          limit: AUDIT_PAGE_SIZE,
+          ...(isProjectScoped && cleanProjectKey ? { projectKey: cleanProjectKey } : {}),
+        }),
         verifyAuditChainBounded(() => reqId !== requestSeqRef.current),
       ]);
       if (reqId !== requestSeqRef.current) return;
-      const newestFirst = Array.isArray(logRes) ? [...logRes].reverse() : [];
+      const logPage = normalizeAuditLogResponse(logRes);
+      const newestFirst = [...logPage.entries].reverse();
       setEntries(newestFirst);
+      setScanCapped(logPage.scanCapped);
       setVerification(verifyRes || null);
       if (
         newestFirst.length < AUDIT_PAGE_SIZE &&
@@ -64,7 +74,7 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
         setIsLoading(false);
       }
     }
-  }, [isProjectScoped]);
+  }, [isProjectScoped, cleanProjectKey]);
 
   const loadOlderEntries = useCallback(async () => {
     if (entries.length === 0 || isLoading || isLoadingMore || hasExhaustedOlder) return;
@@ -85,10 +95,12 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
       const olderAsc = await invokeResolver('getAuditLog', {
         limit: AUDIT_PAGE_SIZE,
         beforeSeq: oldestLoadedSeq,
+        ...(isProjectScoped && cleanProjectKey ? { projectKey: cleanProjectKey } : {}),
       });
       if (reqId !== requestSeqRef.current) return;
 
-      const olderNewestFirst = Array.isArray(olderAsc) ? [...olderAsc].reverse() : [];
+      const olderPage = normalizeAuditLogResponse(olderAsc);
+      const olderNewestFirst = [...olderPage.entries].reverse();
       if (olderNewestFirst.length === 0) {
         setHasExhaustedOlder(true);
         return;
@@ -111,10 +123,22 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
         setIsLoadingMore(false);
       }
     }
-  }, [entries, isLoading, isLoadingMore, hasExhaustedOlder, isProjectScoped]);
+  }, [entries, isLoading, isLoadingMore, hasExhaustedOlder, isProjectScoped, cleanProjectKey]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      // Reset ledger state on close so stale entries/verification from a previous DEMO or
+      // LIVE session never flash on reopen.
+      requestSeqRef.current += 1;
+      setEntries([]);
+      setVerification(null);
+      setScanCapped(false);
+      setHasExhaustedOlder(false);
+      setError(null);
+      setIsLoading(false);
+      setIsLoadingMore(false);
+      return;
+    }
     loadLedger();
     return () => {
       // Invalidate any in-flight fetch if modal closes before completion.
@@ -128,9 +152,11 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
 
   const oldestLoadedSeq =
     entries.length > 0 ? entries.reduce((min, item) => Math.min(min, item.seq), entries[0].seq) : null;
+  const usableVerification =
+    verification && isAuditChainVerification(verification) ? verification : null;
   const isTruncated = Boolean(
-    verification &&
-      verification.totalEntries > entries.length &&
+    usableVerification &&
+      usableVerification.totalEntries > entries.length &&
       (!isProjectScoped || !hasExhaustedOlder)
   );
   const canLoadOlder =
@@ -185,7 +211,7 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
                 color: 'var(--mt-text-primary)',
               }}
             >
-              <RefreshCw size={14} /> {isLoading ? 'Verifying...' : 'Verify Hash Chain'}
+              <RefreshCw size={14} /> {isLoading ? 'Verifying...' : 'Verify Hash Chain (server-side)'}
             </button>
             <button
               type="button"
@@ -217,15 +243,36 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
             </div>
           )}
 
-          {verification && (
+          {verification && !usableVerification ? (
+            <div
+              role="status"
+              style={{
+                marginBottom: 16,
+                padding: '12px 14px',
+                borderRadius: 6,
+                background: 'var(--mt-warning-bg)',
+                border: '1px solid var(--mt-warning-border)',
+                color: 'var(--mt-warning-text)',
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              Verification unavailable — the backend returned a malformed hash-chain verification
+              payload. Treat the ledger as unverified and retry.
+            </div>
+          ) : usableVerification ? (
             <div
               style={{
                 marginBottom: 16,
                 padding: '12px 14px',
                 borderRadius: 6,
-                background: verification.valid ? 'var(--mt-success-bg)' : 'var(--mt-danger-bg)',
+                background: usableVerification.valid
+                  ? 'var(--mt-success-bg)'
+                  : 'var(--mt-danger-bg)',
                 border: `1px solid ${
-                  verification.valid ? 'var(--mt-success-border)' : 'var(--mt-danger-border)'
+                  usableVerification.valid
+                    ? 'var(--mt-success-border)'
+                    : 'var(--mt-danger-border)'
                 }`,
                 display: 'flex',
                 alignItems: 'center',
@@ -235,7 +282,7 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {verification.valid ? (
+                {usableVerification.valid ? (
                   <ShieldCheck size={18} color="var(--mt-success-text)" aria-hidden="true" />
                 ) : (
                   <ShieldAlert size={18} color="var(--mt-danger-text)" aria-hidden="true" />
@@ -245,22 +292,24 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
                     style={{
                       fontSize: 13,
                       fontWeight: 800,
-                      color: verification.valid
+                      color: usableVerification.valid
                         ? 'var(--mt-success-text)'
                         : 'var(--mt-danger-text)',
                     }}
                   >
-                    {verification.valid
-                      ? verification.truncated
-                        ? `HASH CHAIN PARTIALLY VERIFIED THROUGH SEQ #${verification.verifiedToSeq ?? verification.windowEntryCount ?? 0} OF ${verification.totalEntries} (WINDOW TRUNCATED)`
-                        : `HASH CHAIN VERIFIED (${verification.totalEntries} tamper-evident entries)`
+                    {usableVerification.valid
+                      ? usableVerification.truncated
+                        ? `HASH CHAIN PARTIALLY VERIFIED THROUGH SEQ #${usableVerification.verifiedToSeq ?? usableVerification.windowEntryCount ?? 0} OF ${usableVerification.totalEntries} (WINDOW TRUNCATED)`
+                        : `HASH CHAIN VERIFIED (${usableVerification.totalEntries} tamper-evident entries)`
                       : `CHAIN INTEGRITY FAILURE${
-                          verification.brokenAtSeq ? ` AT SEQ #${verification.brokenAtSeq}` : ''
+                          usableVerification.brokenAtSeq
+                            ? ` AT SEQ #${usableVerification.brokenAtSeq}`
+                            : ''
                         }`}
                   </div>
-                  {verification.reason && (
+                  {usableVerification.reason && (
                     <div style={{ fontSize: 11, color: 'var(--mt-danger-text)', marginTop: 2 }}>
-                      {verification.reason}
+                      {usableVerification.reason}
                     </div>
                   )}
                 </div>
@@ -272,12 +321,12 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
                   color: 'var(--mt-text-secondary)',
                 }}
               >
-                Head: {verification.headHash.slice(0, 20)}...
+                Head: {usableVerification.headHash.slice(0, 20)}...
               </div>
             </div>
-          )}
+          ) : null}
 
-          {isProjectScoped && verification && !isTruncated && (
+          {isProjectScoped && usableVerification && !isTruncated && !scanCapped && (
             <div
               role="status"
               style={{
@@ -292,12 +341,32 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
               }}
             >
               Showing all {entries.length} audit {entries.length === 1 ? 'entry' : 'entries'} for
-              project {cleanProjectKey} (global ledger holds {verification.totalEntries} chained
-              entries; hash-chain verification covers the full ledger).
+              project {cleanProjectKey} (global ledger holds {usableVerification.totalEntries}{' '}
+              chained entries; hash-chain verification covers the full ledger).
             </div>
           )}
 
-          {isTruncated && verification && (
+          {scanCapped && (
+            <div
+              role="status"
+              style={{
+                marginBottom: 14,
+                padding: '10px 12px',
+                borderRadius: 6,
+                background: 'var(--mt-warning-bg)',
+                border: '1px solid var(--mt-warning-border)',
+                color: 'var(--mt-warning-text)',
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              Listing capped — older entries exist. The {entries.length} most recent{' '}
+              {entries.length === 1 ? 'entry' : 'entries'} were scanned; older entries exist but
+              were not scanned in this pass.
+            </div>
+          )}
+
+          {isTruncated && usableVerification && (
             <div
               role="status"
               style={{
@@ -312,8 +381,8 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
               }}
             >
               {isProjectScoped
-                ? `Showing ${entries.length} audit entries for project ${cleanProjectKey} (global ledger holds ${verification.totalEntries} entries; click Load Older Entries for earlier pages).`
-                : `Showing ${entries.length} of ${verification.totalEntries} audit entries. Hash-chain verification above covers all ${verification.totalEntries} entries.`}
+                ? `Showing ${entries.length} audit entries for project ${cleanProjectKey} (global ledger holds ${usableVerification.totalEntries} entries; click Load Older Entries for earlier pages).`
+                : `Showing ${entries.length} of ${usableVerification.totalEntries} audit entries. Hash-chain verification above covers all ${usableVerification.totalEntries} entries.`}
             </div>
           )}
 
@@ -352,60 +421,76 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {entries.map((entry) => (
-                    <tr
-                      key={entry.seq}
-                      style={{
-                        borderBottom: '1px solid var(--mt-border-subtle)',
-                        verticalAlign: 'top',
-                      }}
-                    >
-                      <td style={{ padding: '8px 10px', fontWeight: 700 }}>#{entry.seq}</td>
-                      <td
+                  {entries.map((entry, idx) => {
+                    const entryUsable = isAuditLogEntry(entry);
+                    return (
+                      <tr
+                        key={entryUsable ? entry.seq : `malformed-${idx}`}
                         style={{
-                          padding: '8px 10px',
-                          whiteSpace: 'nowrap',
-                          color: 'var(--mt-text-secondary)',
+                          borderBottom: '1px solid var(--mt-border-subtle)',
+                          verticalAlign: 'top',
                         }}
                       >
-                        {entry.timestamp}
-                      </td>
-                      <td
-                        style={{
-                          padding: '8px 10px',
-                          fontWeight: 700,
-                          color: 'var(--mt-brand-text)',
-                        }}
-                      >
-                        {entry.action}
-                        {Object.keys(entry.details || {}).length > 0 && (
-                          <div
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 400,
-                              color: 'var(--mt-text-secondary)',
-                              marginTop: 2,
-                              maxWidth: 220,
-                              wordBreak: 'break-word',
-                            }}
-                          >
-                            {JSON.stringify(entry.details)}
-                          </div>
-                        )}
-                      </td>
-                      <td style={{ padding: '8px 10px', fontWeight: 600 }}>{entry.targetKey}</td>
-                      <td style={{ padding: '8px 10px', fontFamily: 'monospace', fontSize: 10 }}>
-                        {entry.actorAccountId}
-                      </td>
-                      <td style={{ padding: '8px 10px', fontSize: 10 }}>{entry.authMethod}</td>
-                      <td style={{ padding: '8px 10px', fontFamily: 'monospace', fontSize: 10 }}>
-                        <div title={entry.entryHash}>cur: {entry.entryHash.slice(0, 12)}...</div>
-                        <div title={entry.prevHash} style={{ color: 'var(--mt-text-secondary)' }}>
-                          prev: {entry.prevHash.slice(0, 12)}...
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        <td style={{ padding: '8px 10px', fontWeight: 700 }}>#{entry.seq}</td>
+                        <td
+                          style={{
+                            padding: '8px 10px',
+                            whiteSpace: 'nowrap',
+                            color: 'var(--mt-text-secondary)',
+                          }}
+                        >
+                          {entry.timestamp}
+                        </td>
+                        <td
+                          style={{
+                            padding: '8px 10px',
+                            fontWeight: 700,
+                            color: 'var(--mt-brand-text)',
+                          }}
+                        >
+                          {entry.action}
+                          {entry.details && Object.keys(entry.details).length > 0 && (
+                            <div
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 400,
+                                color: 'var(--mt-text-secondary)',
+                                marginTop: 2,
+                                maxWidth: 220,
+                                wordBreak: 'break-word',
+                              }}
+                            >
+                              {JSON.stringify(entry.details)}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '8px 10px', fontWeight: 600 }}>{entry.targetKey}</td>
+                        <td style={{ padding: '8px 10px', fontFamily: 'monospace', fontSize: 10 }}>
+                          {entry.actorAccountId}
+                        </td>
+                        <td style={{ padding: '8px 10px', fontSize: 10 }}>{entry.authMethod}</td>
+                        <td style={{ padding: '8px 10px', fontFamily: 'monospace', fontSize: 10 }}>
+                          {entryUsable ? (
+                            <>
+                              <div title={entry.entryHash}>
+                                cur: {entry.entryHash.slice(0, 12)}...
+                              </div>
+                              <div
+                                title={entry.prevHash}
+                                style={{ color: 'var(--mt-text-secondary)' }}
+                              >
+                                prev: {entry.prevHash.slice(0, 12)}...
+                              </div>
+                            </>
+                          ) : (
+                            <div style={{ color: 'var(--mt-text-secondary)' }}>
+                              Hash unavailable
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -4,6 +4,20 @@
 
 Use this runbook when proving the **Best app with Atlassian MCP** path or validating a deployment for another agent. It distinguishes real hosted `rovo:mcp` evidence from local test evidence.
 
+## Hosted MCP quickstart (read + write)
+
+Shortest judge path for one read and one write tool invocation. This complements, not replaces, the full procedure in section 3 and the evidence checklist in section 4; the response fields quoted below are the shipped contract in [src/mcp-server.ts](../../src/mcp-server.ts).
+
+1. **Enable external MCP exposure (off by default):** a site or org admin turns on MedTrace's tools under **Atlassian Administration -> Apps -> Sites -> <site> -> Connected apps -> MedTrace**. On dual-product Jira+Confluence sites keep **both** product toggles Enabled — production evidence (2026-11-26/27, section below) showed that disabling `?product=confluence` while `?product=jira` stays Enabled makes the tools fetch fail with `App is not allowed to expose its tools over the external MCP endpoint`.
+2. **Connect the client** to the hosted server URL above and complete the OAuth 2.1 consent flow (a client with native remote-MCP support or the `mcp-remote` adapter; verified Claude Code example in the v7.5.0 evidence below). Ensure **Sync Live Atlassian** has already been run in the product whose partition the session will read.
+3. **Read (verify):** invoke `verify-iec-compliance-action` with the drifted live-proof issue key. Expect `initialized`, `datasetMode`, `configuredChecksPassed`, `signatureDriftDetected`, `affectedHazards`, `activeViolations`, and `graphBlastRadius` returned verbatim; capture the response showing drift or a configured-check failure.
+4. **Read (lineage):** invoke `get-hazard-lineage-action` with the same key and capture the connected hazard/spec/work/test/signature chain (or omit the key for the project summary).
+5. **Write (create re-verification task):** invoke `create-reverification-task-action` with the affected `hazardKey` or `issueKey` and a reason such as `Confluence requirement changed from 5.0 to 5.5 mL/hr`. It succeeds only when the invoking user holds Jira `CREATE_ISSUES` plus `EDIT_ISSUES` or project administration permission, and the task is created under that user's identity.
+6. **Expect honest partial failure:** if native issue-link creation fails after the task is created, the response reports it instead of claiming success — inspect `partialSuccess`, `failedLinkKeys`, `missingLinkKeys`, `linkErrors`, and `fullyLinked` / `linksVerified`, then fix the Jira issue-link permission or link manually. Treat the task as fully linked only when `linkedIssueKeys` matches the expected chain and no partial-failure fields remain.
+7. **Partition trap note:** Forge KVS is product-partitioned (Jira vs Confluence). If a read tool returns `initialized: false` with additive `nextSteps[]`/`partitionHint` guidance (plus the `Run Sync Live Atlassian in the MedTrace UI` remediation text), the session hit an unsynced partition: follow `nextSteps` — run **Sync Live Atlassian** in that product's MedTrace UI and prefer the Jira-connected context when the proof chain was created from Jira. On consent-looping dual-product sites Confluence's partition can remain uninitialized while Jira's partition and **Ask Rovo (`MedTrace Auditor`)** work normally.
+
+Agents driving these tools can follow the bundled third-party agent skill at [mcp-server/skills/medtrace-regulatory-auditor/SKILL.md](../../mcp-server/skills/medtrace-regulatory-auditor/SKILL.md).
+
 ## 1. Evidence hierarchy
 
 | Evidence | What it proves | What it does not prove |
@@ -74,13 +88,13 @@ Screenshots of the local stdio MCP bridge, source code, or the manifest are supp
 
 ## 6. Future `app.rovo` manifest metadata compatibility
 
-Atlassian's Forge documentation describes future `app.rovo` metadata (`tag`, `description`, and `keywords`) becoming required for apps declaring Rovo modules. The repository must not add that field before the installed tooling supports it: `@forge/manifest` `13.9.0` currently rejects `app.rovo` as an unknown property, so adding it makes `npm run lint:manifest` fail.
+Atlassian made `app.rovo` metadata (`tag`, `description`, and `keywords`) mandatory for apps declaring `rovo:skill` or `rovo:mcp` modules on Nov 27 2026 (enforced Jan 5 2027), so [manifest.yml](../../manifest.yml) now declares it. Verified constraints via `forge lint` v16 and the manifest reference: `tag` must match `^[a-z0-9]+(-[a-z0-9]+)*$` (lowercase kebab-case) and must not exceed 8 characters (`medtrace`), `description` must not exceed 100 characters, and the combined length of all `keywords` must not exceed 50 characters. No released `@forge/manifest` schema accepts the field yet (`13.9.1` and `13.9.2-next.1` reject it as an unknown property; `@forge/cli@16.0.0` pins `13.9.1`), so [scripts/validate-manifest.mjs](../../scripts/validate-manifest.mjs) patches the exported JSON schema in memory to validate `app.rovo` offline against those constraints while all other validations run unchanged.
 
 When upgrading Forge CLI or `@forge/manifest`, future agents must:
 
 1. check the current Atlassian `rovo:mcp` / Rovo manifest documentation;
 2. test a small manifest change locally with `npm run lint:manifest`;
-3. add `app.rovo` only when the installed schema accepts it;
+3. remove the in-memory `app.rovo` schema shim from `scripts/validate-manifest.mjs` once the installed `@forge/manifest` accepts the field natively;
 4. run `forge lint` before deployment;
 5. update this section and [../01-architecture/forge-modules.md](../01-architecture/forge-modules.md) with the verified schema behavior.
 
@@ -96,7 +110,7 @@ Autonomous production probes against the live v7.0.0 deployment confirmed:
 - Confluence page edit (SRS-201, v4→v5, 5.5→5.6 mL/hr) automatically revoked signature `sig-srs-3964930` within seconds (`AUTOMATIC REVOCATION` invalidation reason, hash drift `41e2589b...` → `c56a3eee...`), flipped hazard to `ACTION_REQUIRED`, dropped suite to `verifiedPercentage: 0` with `releaseBlocked: true`.
 - Workflow validator **blocked** `MEDTRACE-2` into the release status `10002` (5 occurrences) at the same target as the row below.
 - A `MEDTRACE-6` transition was also **approved** into the same target status `10002` at `2026-11-25T19:27:51Z`, but this is **not** proof of the compliant path: a signed `get-hazard-lineage` probe reports `found: false` for `MEDTRACE-6`, i.e. it is an **untracked, non-safety-tagged** issue, so the approval exercised the fail-open untracked-issue path. The compliant positive path — a **tracked** chain member transitioning to `Done` with a valid signed baseline — remains **unproven** and must be demonstrated with a `get-hazard-lineage`-visible issue key.
-- Live Teamwork Graph spec-owner lookup returned `status=OK` with `1 owner(s)` for Confluence pages `3964930` and `3964950` (`fetchSpecOwnersFromTeamworkGraph`).
+- Live Teamwork Graph spec-owner lookup returned `status=OK` with `1 owner(s)` for Confluence pages `3964930` and `3964950` (`fetchSpecOwnersFromTeamworkGraph`; this opt-in enrichment has since been removed entirely as dead code after `read:graph:*` scopes were dropped — see ADR-003).
 - Live Rovo/MCP `verify-iec-compliance-action` executed against `MEDTRACE-2` on an initialized `LIVE` suite and correctly reported `signatureDriftDetected: true` with `configuredChecksPassed: false`.
 
 Remaining manual steps (each requires an interactive Atlassian browser session, not this runbook's signed probes):
@@ -111,7 +125,7 @@ Live verification against production (`7.4.0` and `7.5.0` after resolving the `r
 
 - **Production deployment & HMAC webtrigger (`2026-11-26T20:05:54Z` UTC):** `forge deploy -e production --non-interactive --approve MAJOR_VERSION_RULE` deployed `7.5.0` across all 4 installations (`one-atlas-feur.atlassian.net` and `farhantanvir277.atlassian.net` for Jira & Confluence, all `Up-to-date`), and `SKIP_ROTATE=1 FORGE_SITE=farhantanvir277.atlassian.net bash scripts/rotate-mcp-secret.sh` passed (`401` invalid sig, `200` GET, `200`/`409`/`409`/`200` replay defense, `400` unknown action, `403` `verify-release-gate` on global drifted suite).
 - **Compliant tracked baseline & re-verification closeout (`one-atlas-feur.atlassian.net`, `MEDTRACE`):**
-  - `MEDTRACE-4` (`HAZ-MEDTRACE-4`, `SRS-204 Display Auto-Dim`, `TEST-MEDTRACE-4` `PASSED`, valid Part 11 signature) reached **`VERIFIED`**, `verify-release-gate` (`transitionToDone: true`) returned HTTP `200` (`result: true`), and its linked `medtrace-reverification` task `MEDTRACE-8` returned HTTP `200` (`result: true`), matching production `WorkflowValidator` `Transition APPROVED` logs (`MEDTRACE-4`, `MEDTRACE-8`) and `[TeamworkGraph] specOwners 3866646: 1 owner(s), status=OK`.
+  - `MEDTRACE-4` (`HAZ-MEDTRACE-4`, `SRS-204 Display Auto-Dim`, `TEST-MEDTRACE-4` `PASSED`, valid Part 11 signature) reached **`VERIFIED`**, `verify-release-gate` (`transitionToDone: true`) returned HTTP `200` (`result: true`), and its linked `medtrace-reverification` task `MEDTRACE-8` returned HTTP `200` (`result: true`), matching production `WorkflowValidator` `Transition APPROVED` logs (`MEDTRACE-4`, `MEDTRACE-8`) and `[TeamworkGraph] specOwners 3866646: 1 owner(s), status=OK` (this opt-in spec-owner Teamwork Graph enrichment has since been removed entirely as dead code after `read:graph:*` scopes were dropped — see ADR-003; current lineage lookups are Jira REST only).
 - **Service Management live proof bootstrap (`farhantanvir277.atlassian.net`, `SMK`):**
   - **Sync Live Atlassian** cleared `SMK`'s synthetic `DEMO` dataset into uninitialized `LIVE` onboarding (`Audit Log (1)` -> `Audit Log (2)`).
   - **Create Live Proof Chain** created Confluence SRS page `4620289` (`SRS MedTrace Live Proof SMK 20261126-200729`, SHA-256 `5a855fae6a4220b90124e29c7a48bf90fbf983adde19676839e58bf0694a9b33`), native Jira Hazard `SMK-1` (`CLASS C`), native Verification Test `SMK-2`, and native Implementation Work `SMK-3` (`Audit Log (4)`), and recorded `SMK-2` as `PASSED` (`Audit Log (5)`).

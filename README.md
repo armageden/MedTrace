@@ -28,7 +28,7 @@ Forge-side evaluation, live sync, Confluence drift checks, and audit writes run 
   - Exports supporting traceability records as JSON, CWE-1236 formula-safe CSV, or printable report (`#fda-export-printable`).
 - **Rovo AI & MCP Bridge ([src/mcp-server.ts](src/mcp-server.ts), [mcp-server/index.mjs](mcp-server/index.mjs)):**
   - In-cloud Rovo Agent (`medtrace-regulatory-auditor`) and Atlassian-hosted Rovo MCP (`medtrace-mcp-server`, `https://mcp.atlassian.com/forge/5e49c10e-696f-4984-9d00-4a47d0a5dd99` over OAuth 2.1 when enabled by a site/org admin under Connected apps) exposing `get-hazard-lineage-action`, `verify-iec-compliance-action`, and `create-reverification-task-action`.
-  - Standalone local MCP stdio server (`SERVER_VERSION = '1.1.0'`) uses HMAC-SHA256 and replay protection. Its `get-hazard-lineage` webtrigger request returns a matching lineage when a lookup key is provided (omitting `availableKeys` on misses), or only a status summary without `traceLinks` when omitted (never dumping the full suite over the shared perimeter secret). The configured MCP client receives that response and may retain it under its own policies.
+  - Standalone local MCP stdio server (`SERVER_VERSION = '1.1.0'`) uses HMAC-SHA256 and replay protection. Its `get-hazard-lineage` webtrigger request returns a matching lineage when a lookup key is provided (omitting `availableKeys` on misses, with human-identifying signer fields `signedBy` / `signedByAccountId` stripped server-side while validity status, timestamps, and seal metadata are preserved), or only a status summary without `traceLinks` when omitted (never dumping the full suite over the shared perimeter secret). The configured MCP client receives that response and may retain it under its own policies.
 
 ## Architecture Overview
 
@@ -45,7 +45,7 @@ Forge-side evaluation, live sync, Confluence drift checks, and audit writes run 
                                           +-----------------------------------------------+
 +------------------------+  Rovo Actions  | ComplianceEngine / SeederService (vlock KVS)  |
 | Jira / Confluence UI   +--------------->+ LiveIngestionService + AuditLogService        |
-| Workflow Gate (ECO-624)|                | TeamworkGraphService (Jira REST + TWG)        |
+| Workflow Gate (ECO-624)|                | TeamworkGraphService (Jira REST)              |
 +------------------------+                +-----------------------------------------------+
 ```
 

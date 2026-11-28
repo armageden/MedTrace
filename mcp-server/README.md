@@ -15,6 +15,12 @@ The primary MCP integration is Atlassian-hosted: the `rovo:mcp` module in `manif
 
 The stdio bridge documented in the rest of this README is a **separate, optional** integration that forwards HMAC-signed requests to the app's Forge webtrigger — useful where remote MCP with OAuth is unavailable.
 
+## Third-party agent skill
+
+MedTrace bundles an open-source agent skill at [skills/medtrace-regulatory-auditor/SKILL.md](./skills/medtrace-regulatory-auditor/SKILL.md). It is a single Markdown file with `name` + `description` YAML frontmatter followed by an instruction body that teaches a third-party agent how to set up the hosted MCP endpoint (or the optional stdio bridge), drive the three `rovo:mcp` tools (`get-hazard-lineage-action`, `verify-iec-compliance-action`, `create-reverification-task-action`) through a read -> verify -> create re-verification task -> confirm-links workflow, and respect MedTrace's honest boundaries (assisted tooling, sign-off in the MedTrace UI only, no compliance-certification claims).
+
+Agents that support the Agent Skills / SKILL.md convention (for example Claude Code, which discovers skill folders containing a SKILL.md file with `name` and `description` frontmatter) can add the folder directly; agents without native skill support can read the same file as plain operating instructions for the MedTrace MCP tools.
+
 ## Configuration & `.env` Rules
 
 On CLI startup, [mcp-server/index.mjs](./index.mjs) loads `.env` from `process.cwd()` first, falling back to the repository root (`..`). Pre-set process environment variables always win over `.env`.
@@ -30,7 +36,7 @@ On CLI startup, [mcp-server/index.mjs](./index.mjs) loads `.env` from `process.c
 The server **fails closed** (exits with status `1`) if either variable is missing, empty, or invalid:
 
 ```bash
-# Forge CLI v15 webtrigger commands:
+# Forge CLI v16 webtrigger commands:
 #   forge webtrigger list -f mcp-sync-webtrigger -e production
 #   forge webtrigger create -f mcp-sync-webtrigger -e production
 MEDTRACE_WEBTRIGGER_URL="https://<your-forge-webtrigger-url>"
@@ -72,12 +78,13 @@ MEDTRACE_MCP_SECRET="<your-32-byte-hex-secret>"
 - **Standard Error Codes:**
   - `-32700` (`Parse error`, `id: null`): Malformed JSON input (checked before reading `id`).
   - `-32600` (`Invalid Request`): Batch arrays, non-object payloads, non-`2.0` `jsonrpc` versions, invalid `id` types, or missing `method`.
-  - `-32601`: Unknown JSON-RPC method or unknown MCP tool name.
+  - `-32602` (`Unknown tool`): Unknown MCP tool name (per MCP tools spec).
+  - `-32601`: Unknown/unsupported JSON-RPC method.
   - `-32602` (`Invalid params`): Non-object `params` or `params.arguments`, missing tool `name`, or invalid arguments to `medtrace_remediate_safety_gap` (validated locally with zero HTTP calls).
 
 ## Available Tools
 
-- `medtrace_get_hazard_lineage`: Queries the 5-stage trace chain (`HAZARD <-> SPEC <-> WORK <-> TEST <-> SIGNATURE`) via signed `POST action: "get-hazard-lineage"`. Matches case-insensitively across 9 canonical identifiers (`hazard.key`, `hazard.id`, `work.key`, `work.id`, `test.testKey`, `test.id`, `spec.id`, `spec.pageId`, `signature.id`).
+- `medtrace_get_hazard_lineage`: Queries the 5-stage trace chain (`HAZARD <-> SPEC <-> WORK <-> TEST <-> SIGNATURE`) via signed `POST action: "get-hazard-lineage"`. Matches case-insensitively across 9 canonical identifiers (`hazard.key`, `hazard.id`, `work.key`, `work.id`, `test.testKey`, `test.id`, `spec.id`, `spec.pageId`, `signature.id`). The backend strips the human-identifying signer fields `signedBy` / `signedByAccountId` from the served lineage (validity status, timestamps, and seal metadata are preserved).
   - Returns one matching lineage or `availableKeys` for a miss when a lookup key is provided; when no key is supplied, returns only the status summary without `traceLinks` (preventing full-suite dumps over the shared perimeter secret).
   - Sets `source` dynamically via `formatSourceLabel`:
     - `'Atlassian Cloud (Forge KVS - LIVE)'` (`LIVE`)

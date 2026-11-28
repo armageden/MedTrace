@@ -67,6 +67,67 @@ export interface AuthorizationTarget {
 
 const CONFLUENCE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const CONFLUENCE_GLOBAL_SPACES_PROBE_LIMIT = 10;
+const CONFLUENCE_GLOBAL_SPACES_SCAN_CAP = 100;
+const LOCAL_AUTH_BYPASS_ENV = 'MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS';
+
+let localAuthBypassWarned = false;
+
+/**
+ * Returns true only outside the Forge runtime when the operator explicitly opted in via
+ * `MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS=1`. Warns once per process so silent auth skipping is audible.
+ */
+function isLocalAuthBypassAllowed(): boolean {
+  if (isForgeRuntime()) {
+    return false;
+  }
+  if (process.env[LOCAL_AUTH_BYPASS_ENV] !== '1') {
+    return false;
+  }
+  if (!localAuthBypassWarned) {
+    localAuthBypassWarned = true;
+    console.warn(
+      `[MedTrace RBAC] ${LOCAL_AUTH_BYPASS_ENV}=1 outside the Forge runtime: Atlassian identity and permission checks are being skipped for this process.`
+    );
+  }
+  return true;
+}
+
+/**
+ * Thrown when identity/permission checks cannot run because neither the Forge runtime nor the
+ * explicit local bypass is available. Fails closed instead of silently authorizing.
+ */
+function throwAuthRuntimeUnavailableError(): never {
+  throw new Error(
+    `Forbidden: Atlassian identity and permission checks require the Forge runtime (or explicit ${LOCAL_AUTH_BYPASS_ENV}=1 for local non-Forge runs).`
+  );
+}
+
+/**
+ * Extracts the pagination cursor from a Confluence v2 `_links.next` href (`...&cursor=<value>`).
+ */
+export function extractConfluenceNextCursor(nextLink: unknown): string | undefined {
+  if (typeof nextLink !== 'string') return undefined;
+  const trimmed = nextLink.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed, 'https://confluence.invalid');
+    const cursor = parsed.searchParams.get('cursor');
+    if (cursor && cursor.trim() !== '') {
+      return cursor.trim();
+    }
+  } catch {
+    // Fall back to regex extraction
+  }
+  const match = trimmed.match(/[?&]cursor=([^&#]+)/i);
+  if (match?.[1]) {
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return match[1];
+    }
+  }
+  return undefined;
+}
 
 export function extractCallerAccountId(req?: ForgeResolverRequest<unknown>): string | undefined {
   const direct = req?.context?.accountId;
@@ -207,9 +268,11 @@ export async function verifyJiraIdentity(expectedAccountId: string): Promise<voi
   if (myself.active === false) {
     throw new Error('Forbidden: Jira user account is inactive.');
   }
+  // Fail closed when the session response omits a usable accountId; a missing identity must
+  // never be treated as a match for the expected caller.
   if (
-    typeof myself.accountId === 'string' &&
-    myself.accountId.trim().length > 0 &&
+    typeof myself.accountId !== 'string' ||
+    myself.accountId.trim().length === 0 ||
     myself.accountId.trim() !== expectedAccountId
   ) {
     throw new Error('Forbidden: Authenticated Jira session account mismatch.');
@@ -250,8 +313,11 @@ export async function assertJiraOperatorPermissions(projectKey?: string, issueKe
 }
 
 export async function assertJiraSiteAdminPermissions(expectedAccountId: string): Promise<void> {
-  if (!isForgeRuntime()) {
+  if (isLocalAuthBypassAllowed()) {
     return;
+  }
+  if (!isForgeRuntime()) {
+    throwAuthRuntimeUnavailableError();
   }
   await verifyJiraIdentity(expectedAccountId);
   const res = await api
@@ -424,22 +490,46 @@ async function assertConfluenceOperatorPermissions(spaceId?: string, contentId?:
     return;
   }
 
-  const spacesRes = await api
-    .asUser()
-    .requestConfluence(route`/wiki/api/v2/spaces?type=global&limit=25`);
-  if (!isHttpOk(spacesRes)) {
-    throw new Error('Forbidden: Confluence user session lacks access.');
-  }
-  const spacesData = (await spacesRes.json().catch(() => ({}))) as { results?: unknown };
-  const globalSpaces = (Array.isArray(spacesData.results) ? (spacesData.results as ConfluenceSpaceSummary[]) : []).filter(
-    (s) => {
-      if (typeof s.id !== 'string' || s.id.trim().length === 0) return false;
-      const spaceType = typeof s.type === 'string' ? s.type.trim().toLowerCase() : '';
-      return spaceType === '' || spaceType === 'global';
+  // Cursor-paginate global spaces (up to CONFLUENCE_GLOBAL_SPACES_SCAN_CAP) instead of a single
+  // limit=25 page so operators with later-alphabetical spaces still pass the probe; the per-space
+  // operations probe remains bounded by CONFLUENCE_GLOBAL_SPACES_PROBE_LIMIT.
+  const globalSpaces: ConfluenceSpaceSummary[] = [];
+  let spacesCursor: string | undefined;
+  for (let page = 0; page < CONFLUENCE_GLOBAL_SPACES_SCAN_CAP; page++) {
+    const spacesRes = await api
+      .asUser()
+      .requestConfluence(
+        spacesCursor
+          ? route`/wiki/api/v2/spaces?type=global&limit=25&cursor=${spacesCursor}`
+          : route`/wiki/api/v2/spaces?type=global&limit=25`
+      );
+    if (!isHttpOk(spacesRes)) {
+      if (page === 0) {
+        throw new Error('Forbidden: Confluence user session lacks access.');
+      }
+      break;
     }
-  );
+    const spacesData = (await spacesRes.json().catch(() => ({}))) as {
+      results?: unknown;
+      _links?: { next?: string };
+    };
+    const results = Array.isArray(spacesData.results)
+      ? (spacesData.results as ConfluenceSpaceSummary[])
+      : [];
+    globalSpaces.push(...results);
+    const nextCursor = extractConfluenceNextCursor(spacesData?._links?.next);
+    if (!nextCursor || globalSpaces.length >= CONFLUENCE_GLOBAL_SPACES_SCAN_CAP) {
+      break;
+    }
+    spacesCursor = nextCursor;
+  }
+  const probedSpaces = globalSpaces.filter((s) => {
+    if (typeof s.id !== 'string' || s.id.trim().length === 0) return false;
+    const spaceType = typeof s.type === 'string' ? s.type.trim().toLowerCase() : '';
+    return spaceType === '' || spaceType === 'global';
+  });
 
-  for (const space of globalSpaces.slice(0, CONFLUENCE_GLOBAL_SPACES_PROBE_LIMIT)) {
+  for (const space of probedSpaces.slice(0, CONFLUENCE_GLOBAL_SPACES_PROBE_LIMIT)) {
     const sid = String(space.id).trim();
     const opRes = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces/${sid}/operations`);
     if (!isHttpOk(opRes)) continue;
@@ -483,6 +573,8 @@ export async function assertAuthorizedReader(
       await verifyJiraIdentity(accountId);
       await assertJiraReaderPermissions(scope.effectiveProjectKey, scope.effectiveIssueKey);
     }
+  } else if (!isLocalAuthBypassAllowed()) {
+    throwAuthRuntimeUnavailableError();
   }
 
   return {
@@ -523,6 +615,8 @@ export async function assertAuthorizedOperator(
       await verifyJiraIdentity(accountId);
       await assertJiraOperatorPermissions(scope.effectiveProjectKey, scope.effectiveIssueKey);
     }
+  } else if (!isLocalAuthBypassAllowed()) {
+    throwAuthRuntimeUnavailableError();
   }
 
   return {
@@ -718,13 +812,21 @@ function extractAuditEntryProjectKeys(entry: AuditLogEntry, index: LinkProjectIn
 /**
  * Filters audit log entries to projects and Confluence pages readable by the caller, omitting unauthorized
  * multi-project or restricted-page entries without mutating remaining entries so hash chains remain verifiable.
+ * `options.projectKey` narrows the visible window to a caller-supplied (e.g. getAuditLog payload) project scope.
  */
 export async function filterAuditEntriesForCaller(
   caller: AuthorizedCaller,
   entries: AuditLogEntry[],
-  rawSuite: ComplianceSummary
+  rawSuite: ComplianceSummary,
+  options?: { projectKey?: string }
 ): Promise<AuditLogEntry[]> {
   if (entries.length === 0) return entries;
+
+  const scopeProjectKey = ((): string | undefined => {
+    const raw = typeof options?.projectKey === 'string' ? options.projectKey.trim().toUpperCase() : '';
+    return raw && JIRA_PROJECT_KEY_RE.test(raw) ? raw : undefined;
+  })();
+  const effectiveProjectKey = caller.projectKey || scopeProjectKey;
 
   const runtimeActive = isForgeRuntime();
   if (
@@ -760,8 +862,8 @@ export async function filterAuditEntriesForCaller(
 
   const isProjectAuthorized = async (projectKey: string): Promise<boolean> => {
     const clean = projectKey.trim().toUpperCase();
-    if (caller.projectKey) {
-      if (clean === caller.projectKey) return true;
+    if (effectiveProjectKey) {
+      if (clean === effectiveProjectKey) return true;
       if (!runtimeActive) return false;
     }
     if (!runtimeActive) return true;
@@ -774,7 +876,7 @@ export async function filterAuditEntriesForCaller(
   };
 
   const canBrowseGlobal = async (): Promise<boolean> => {
-    if (!runtimeActive) return !caller.projectKey;
+    if (!runtimeActive) return !effectiveProjectKey;
     if (globalBrowsePerm === undefined) {
       globalBrowsePerm = await hasJiraBrowsePermissionForCaller(undefined);
     }
@@ -784,7 +886,7 @@ export async function filterAuditEntriesForCaller(
   const out: AuditLogEntry[] = [];
   for (const entry of entries) {
     if (entry.action === 'SEED_DEMO' || entry.action === 'DEMO_SIMULATION') {
-      if (rawSuite.datasetMode === 'DEMO' || (!caller.projectKey && !runtimeActive)) {
+      if (rawSuite.datasetMode === 'DEMO' || (!effectiveProjectKey && !runtimeActive)) {
         out.push(entry);
       }
       continue;
@@ -792,11 +894,15 @@ export async function filterAuditEntriesForCaller(
 
     const entryProjects = extractAuditEntryProjectKeys(entry, index);
 
-    if (caller.projectKey) {
-      if (!entryProjects.has(caller.projectKey)) {
+    // Strict project scope: extension-scoped callers (unchanged behavior), or LIVE Forge runtime
+    // suites narrowed by an explicit caller-supplied project scope. Entries without extractable
+    // project keys are omitted for scoped callers here.
+    if (caller.projectKey || (effectiveProjectKey && runtimeActive && rawSuite.datasetMode === 'LIVE')) {
+      const scopeKey = caller.projectKey || effectiveProjectKey!;
+      if (!entryProjects.has(scopeKey)) {
         continue;
       }
-      const foreignProjects = Array.from(entryProjects).filter((p) => p !== caller.projectKey);
+      const foreignProjects = Array.from(entryProjects).filter((p) => p !== scopeKey);
       // Omit multi-project entries entirely if the caller cannot browse all referenced projects so entryHash remains verifiable.
       let allForeignAllowed = true;
       for (const fp of foreignProjects) {
@@ -811,8 +917,13 @@ export async function filterAuditEntriesForCaller(
       continue;
     }
 
-    // Global / Confluence context without explicit projectKey
+    // Global / Confluence context without extension projectKey
     if (!runtimeActive || rawSuite.datasetMode === 'DEMO') {
+      // Still apply a caller-supplied project scope to DEMO-mode entries that carry project keys;
+      // entries without extractable project keys stay visible so scoped DEMO audits keep their history.
+      if (scopeProjectKey && entryProjects.size > 0 && !entryProjects.has(scopeProjectKey)) {
+        continue;
+      }
       out.push(entry);
       continue;
     }
@@ -855,11 +966,17 @@ export async function assertOperatorAuthorizedForTarget(
   }
 ): Promise<void> {
   const suite = await SeederService.getActiveComplianceSuite();
+  const accountId = extractCallerAccountId(req);
   if (suite.datasetMode === 'DEMO') {
+    // DEMO data still requires an authenticated caller and a valid extension/scope context
+    // (cross-project confused-deputy checks); only the per-issue/per-page target checks are skipped.
+    if (!accountId) {
+      throw new Error('Unauthorized: Authenticated Atlassian accountId is required in resolver context.');
+    }
+    normalizeAndValidateScope(req?.context?.extension, undefined);
     return;
   }
 
-  const accountId = extractCallerAccountId(req);
   const scope = normalizeAndValidateScope(req?.context?.extension, undefined);
 
   const assertFallbackJiraOperator = async (derivedIssueKey?: string): Promise<void> => {

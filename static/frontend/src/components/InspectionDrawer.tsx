@@ -4,7 +4,7 @@ import { useDialogA11y } from '../hooks/useDialogA11y';
 import {
   getErrorMessage,
   getSafeHttpsUrl,
-  hasPriorSignature,
+  getSignatureBadgeState,
   validateHttpsUrlError,
 } from '../utils';
 import { BlastRadiusCard } from './BlastRadiusCard';
@@ -96,6 +96,7 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const initializedLinkIdRef = useRef<string | null>(null);
   const bindDirtyRef = useRef(false);
+  const syncedWorkKeyRef = useRef<string | null>(null);
   const syncedSnapshotRef = useRef<{
     testStatus: VerificationTest['status'];
     evidenceUrl: string;
@@ -137,19 +138,21 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
     if (!currentLink) {
       initializedLinkIdRef.current = null;
       bindDirtyRef.current = false;
+      syncedWorkKeyRef.current = null;
       syncedSnapshotRef.current = null;
       return;
     }
     const nextEvidence = currentLink.test.evidenceUrl || '';
     const nextNotes = currentLink.test.notes || '';
     const nextMeaning = currentLink.signature.meaning || DEFAULT_SIGN_MEANING;
+    const nextWorkKey = currentLink.work?.key || '';
     const prevSnapshot = syncedSnapshotRef.current;
 
     if (initializedLinkIdRef.current !== currentLink.id) {
       initializedLinkIdRef.current = currentLink.id;
       bindDirtyRef.current = false;
 
-      setBindIssueInput(currentLink.work.key || contextIssueKey || '');
+      setBindIssueInput(nextWorkKey || contextIssueKey || '');
       setTestStatusInput(currentLink.test.status);
       setTestEvidenceUrl(nextEvidence);
       setTestNotes(nextNotes);
@@ -165,8 +168,14 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
       if (testEvidenceUrl === prevSnapshot.evidenceUrl) setTestEvidenceUrl(nextEvidence);
       if (testNotes === prevSnapshot.notes) setTestNotes(nextNotes);
       if (signMeaning === prevSnapshot.meaning) setSignMeaning(nextMeaning);
+      // Re-sync the bind input when the same link's work.key changes server-side
+      // (e.g. a completed issue bind updates the bound Jira key on the same link id).
+      if (syncedWorkKeyRef.current !== nextWorkKey) {
+        setBindIssueInput(nextWorkKey || contextIssueKey || '');
+      }
     }
 
+    syncedWorkKeyRef.current = nextWorkKey;
     syncedSnapshotRef.current = {
       testStatus: currentLink.test.status,
       evidenceUrl: nextEvidence,
@@ -175,6 +184,7 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
     };
   }, [
     link?.id,
+    link?.work?.key,
     link?.test.status,
     link?.test.evidenceUrl,
     link?.test.notes,
@@ -702,22 +712,25 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
               <span>5. Electronic Attestation &amp; Audit Trail</span>
             </div>
             {(() => {
-              const hasPriorSig = hasPriorSignature(link.signature);
-              const sigBg = link.signature.isValid
-                ? 'var(--mt-success-bg)'
-                : hasPriorSig
-                  ? 'var(--mt-danger-bg)'
-                  : 'var(--mt-warning-bg)';
-              const sigColor = link.signature.isValid
-                ? 'var(--mt-success-text)'
-                : hasPriorSig
-                  ? 'var(--mt-danger-text)'
-                  : 'var(--mt-warning-text)';
-              const sigBadgeText = link.signature.isValid
-                ? 'VALID SIGNATURE'
-                : hasPriorSig
-                  ? 'SIGNATURE REVOKED'
-                  : 'UNSIGNED';
+              const badgeState = getSignatureBadgeState(link.signature);
+              const sigBg =
+                badgeState === 'valid'
+                  ? 'var(--mt-success-bg)'
+                  : badgeState === 'invalidated'
+                    ? 'var(--mt-danger-bg)'
+                    : 'var(--mt-warning-bg)';
+              const sigColor =
+                badgeState === 'valid'
+                  ? 'var(--mt-success-text)'
+                  : badgeState === 'invalidated'
+                    ? 'var(--mt-danger-text)'
+                    : 'var(--mt-warning-text)';
+              const sigBadgeText =
+                badgeState === 'valid'
+                  ? 'VALID SIGNATURE'
+                  : badgeState === 'invalidated'
+                    ? 'SIGNATURE REVOKED'
+                    : 'UNSIGNED';
               return (
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span style={{ fontWeight: 700, fontSize: 12, color: 'var(--mt-text-primary)' }}>

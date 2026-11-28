@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ComplianceSummary, ForgePanelContext } from '../types';
+import { getSignatureBadgeState } from '../utils';
 import {
   ShieldAlert,
   ShieldCheck,
@@ -82,9 +83,13 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
     }
     return count;
   })();
-  const invalidSigCount = summary.traceLinks.filter((l) => !l.signature?.isValid).length;
-  const driftCount = summary.signatureDriftCount;
-  const unsignedOrInvalidCount = Math.max(0, invalidSigCount - driftCount);
+  // Per-link signature predicate: `invalidated` = prior signature metadata present but the
+  // hash no longer matches (drift); `unsigned` = invalid with no prior signature. Deriving
+  // both from the same links avoids mixing the backend spec-level signatureDriftCount
+  // denominator with per-link attestation state.
+  const signatureStates = summary.traceLinks.map((l) => getSignatureBadgeState(l?.signature));
+  const driftCount = signatureStates.filter((state) => state === 'invalidated').length;
+  const unsignedOrInvalidCount = signatureStates.filter((state) => state === 'unsigned').length;
   const blockingCount = summary.blockingReasons.length;
   const gateBlocked = isUninitialized || summary.releaseBlocked;
   const snapshotLabel = (() => {
@@ -168,6 +173,8 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
     };
   }, [isActionsMenuOpen]);
 
+  // When the Forge extension context is unavailable (getForgeContext failed or the
+  // extension type is unknown), show a neutral label instead of assuming a Jira surface.
   const contextLabel = panelContext.issueKey
     ? `Jira Issue: ${panelContext.issueKey}`
     : panelContext.contentId
@@ -176,7 +183,9 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
     ? `Jira Project: ${panelContext.projectKey}`
     : panelContext.isConfluence
     ? 'Confluence Global View'
-    : 'Jira Project View';
+    : panelContext.extensionType
+    ? 'Jira Project View'
+    : 'Atlassian surface context unavailable';
 
   const runMenuAction = (handler: () => void) => {
     setIsActionsMenuOpen(false);
@@ -692,9 +701,9 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
               <span style={{ fontSize: 22, fontWeight: 800, color: 'var(--mt-warning-text)' }}>
                 {driftCount} Drifted
               </span>
-            ) : invalidSigCount > 0 ? (
+            ) : unsignedOrInvalidCount > 0 ? (
               <span style={{ fontSize: 18, fontWeight: 800, color: 'var(--mt-warning-text)' }}>
-                {invalidSigCount} Unsigned / Invalid
+                {unsignedOrInvalidCount} Unsigned / Invalid
               </span>
             ) : (
               <span style={{ fontSize: 22, fontWeight: 800, color: 'var(--mt-success-text)' }}>
@@ -714,6 +723,8 @@ const cardStyle: React.CSSProperties = {
   borderRadius: 6,
   padding: '10px 14px',
   border: '1px solid var(--mt-border-subtle)',
+  minWidth: 0,
+  overflow: 'hidden',
 };
 
 const cardLabel: React.CSSProperties = {

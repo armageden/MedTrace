@@ -196,7 +196,90 @@ describe('FE-07: AuditLogModal truncation notice, beforeSeq pagination, and fail
       expect(
         screen.getByText(/Showing all 2 audit entries for project MED \(global ledger holds 21 chained entries/i)
       ).toBeInTheDocument();
+      // LIVE project surfaces send the optional server-side project filter.
+      expect(mockedInvokeResolver).toHaveBeenCalledWith('getAuditLog', {
+        limit: 100,
+        projectKey: 'MED',
+      });
     });
     expect(screen.queryByRole('button', { name: /Load Older Entries/i })).not.toBeInTheDocument();
   });
+
+  it('renders the honest scanCapped notice when the backend response reports a scan cap', async () => {
+    mockedInvokeResolver.mockImplementation(async (fnKey) => {
+      if (fnKey === 'getAuditLog') {
+        // Explicit scan-cap envelope: only the newest page was scanned.
+        return {
+          entries: makeAuditEntries(146, 150),
+          scanCapped: true,
+        };
+      }
+      if (fnKey === 'verifyAuditChain') {
+        return {
+          valid: true,
+          totalEntries: 150,
+          headHash: 'hash-150-abcdef123456',
+        };
+      }
+      return null;
+    });
+
+    render(<AuditLogModal isOpen={true} projectKey="MED" datasetMode="LIVE" onClose={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Listing capped — older entries exist/i)).toBeInTheDocument();
+    });
+    // The cap notice must replace the completeness claim for the project scope.
+    expect(
+      screen.queryByText(/Showing all .* audit entries for project MED/i)
+    ).not.toBeInTheDocument();
+  });
+
+  it('resets stale ledger state on close so a previous DEMO/LIVE page never flashes on reopen', async () => {
+    const deferred = createDeferred<AuditLogEntry[]>();
+    let callCount = 0;
+    mockedInvokeResolver.mockImplementation(async (fnKey) => {
+      if (fnKey === 'getAuditLog') {
+        callCount += 1;
+        if (callCount === 1) return makeAuditEntries(146, 150);
+        return deferred.promise;
+      }
+      if (fnKey === 'verifyAuditChain') {
+        return {
+          valid: true,
+          totalEntries: 150,
+          headHash: 'hash-150-abcdef123456',
+        };
+      }
+      return null;
+    });
+
+    const { rerender } = render(<AuditLogModal isOpen={true} onClose={() => {}} />);
+    await waitFor(() => {
+      expect(screen.getByText('#150')).toBeInTheDocument();
+    });
+
+    // Close (state must reset), then reopen with a still-pending fetch.
+    rerender(<AuditLogModal isOpen={false} onClose={() => {}} />);
+    rerender(<AuditLogModal isOpen={true} onClose={() => {}} />);
+
+    expect(screen.queryByText('#150')).not.toBeInTheDocument();
+
+    deferred.resolve(makeAuditEntries(1, 5));
+    await waitFor(() => {
+      expect(screen.getByText('#5')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('#150')).not.toBeInTheDocument();
+  });
 });
+
+function createDeferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}

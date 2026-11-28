@@ -129,7 +129,7 @@ export const LiveOnboardingCard: React.FC<LiveOnboardingCardProps> = ({
             style={{
               padding: '8px 14px',
               border: 'none',
-              background: 'var(--mt-success-bg, #006644)',
+              background: 'var(--mt-success-bold, #00875a)',
               color: 'var(--ds-text-inverse, #ffffff)',
             }}
           >

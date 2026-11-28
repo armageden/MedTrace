@@ -17,6 +17,40 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const require = createRequire(import.meta.url);
 const { ProcessorBuilder, ValidationTypes } = require('@forge/manifest');
 
+// ---------------------------------------------------------------------------
+// app.rovo support shim (temporary).
+// `app.rovo` (tag/description/keywords) is mandatory for apps declaring a
+// `rovo:mcp` module since Nov 27 2026 (enforced Jan 5 2027):
+// https://developer.atlassian.com/platform/forge/manifest-reference/#rovo-metadata
+// No released @forge/manifest schema accepts it yet (13.9.1 and 13.9.2-next.1
+// reject `app should NOT have additional property 'rovo'` and skip typedContent
+// parsing; @forge/cli@16.0.0 pins 13.9.1), so patch the exported JSON schema in
+// memory before Ajv compiles it, using the documented constraints. The
+// combined-keywords-length limit is not expressible in JSON Schema and is
+// enforced inside validateManifest(). Remove this shim once @forge/manifest
+// ships the app.rovo schema.
+const APP_ROVO_KEYWORDS_COMBINED_MAX_LENGTH = 50;
+
+try {
+  const fullSchema = require('@forge/manifest/schema.json');
+  const appSchema = fullSchema?.definitions?.AppSchema;
+  if (appSchema?.properties && !('rovo' in appSchema.properties)) {
+    appSchema.properties.rovo = {
+      type: 'object',
+      required: ['tag', 'description', 'keywords'],
+      additionalProperties: false,
+      properties: {
+        tag: { type: 'string', minLength: 1, maxLength: 8, pattern: '^[a-z0-9]+(-[a-z0-9]+)*$' },
+        description: { type: 'string', minLength: 1, maxLength: 100 },
+        keywords: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+      },
+    };
+  }
+} catch {
+  // If the schema export moves in a future @forge/manifest, fail loudly on the
+  // untouched additionalProperties error rather than silently skipping checks.
+}
+
 const REQUIRED_VALIDATIONS = [
   ['FULL', ValidationTypes.FULL],
   ['PRODUCT_TRIGGER', ValidationTypes.PRODUCT_TRIGGER],
@@ -199,6 +233,20 @@ export async function validateManifest(options = {}) {
   if (!typedContent) {
     errors.push('Failed to parse manifest typedContent via @forge/manifest.');
     return { ok: false, errors, warnings, verifiedHandlers };
+  }
+
+  // Combined app.rovo keyword length limit (see shim comment above).
+  const appRovo = typedContent?.app?.rovo;
+  if (appRovo && Array.isArray(appRovo.keywords)) {
+    const combinedKeywordLength = appRovo.keywords.reduce(
+      (n, keyword) => n + (typeof keyword === 'string' ? keyword.length : 0),
+      0
+    );
+    if (combinedKeywordLength > APP_ROVO_KEYWORDS_COMBINED_MAX_LENGTH) {
+      errors.push(
+        `[app-rovo] app.rovo.keywords combined length ${combinedKeywordLength} exceeds ${APP_ROVO_KEYWORDS_COMBINED_MAX_LENGTH} characters.`
+      );
+    }
   }
 
   // Verify compiled backend bundle exists and exports every declared function handler.

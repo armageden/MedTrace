@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ComplianceSummary } from '../types';
-import { hasPriorSignature } from '../utils';
+import { getSignatureBadgeState } from '../utils';
 import { LiveOnboardingCard } from './LiveOnboardingCard';
 import { Search, AlertTriangle, CheckCircle2, AlertOctagon, X } from 'lucide-react';
 
@@ -54,6 +54,7 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
 
   const isDemoMode = summary.datasetMode === 'DEMO';
   const hasNoLinksAtAll = summary.traceLinks.length === 0 && !normalizedQuery;
+  const showNoOpenGaps = !hasNoLinksAtAll && onlyOpenGaps && openGapsCount === 0;
 
   return (
     <div
@@ -157,6 +158,39 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
                       isBusy={isBusy}
                       isConfluence={isConfluence}
                     />
+                  ) : showNoOpenGaps ? (
+                    <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+                      <div
+                        style={{
+                          width: 44,
+                          height: 44,
+                          borderRadius: 22,
+                          background: 'var(--mt-success-bg, #e3fcef)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'var(--mt-success-text, #006644)',
+                        }}
+                      >
+                        <CheckCircle2 size={22} aria-hidden="true" />
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--mt-text-primary, #172b4d)' }}>
+                          No open gaps
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--mt-text-muted, #505f79)',
+                            marginTop: 4,
+                            maxWidth: 440,
+                          }}
+                        >
+                          Every trace link currently passes configured verification checks. Clear the
+                          Open Gaps filter to review all records.
+                        </div>
+                      </div>
+                    </div>
                   ) : (
                   <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
                     <div
@@ -175,9 +209,7 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
                     </div>
                     <div>
                       <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--mt-text-primary, #172b4d)' }}>
-                        {hasNoLinksAtAll
-                          ? 'No traceability records configured'
-                          : 'No matching traceability records found'}
+                        No matching traceability records found
                       </div>
                       <div
                         style={{
@@ -187,24 +219,14 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
                           maxWidth: 440,
                         }}
                       >
-                        {hasNoLinksAtAll ? (
-                          isDemoMode ? (
-                            'Seed the demo dataset or sync Live Atlassian artifacts to populate the traceability matrix.'
-                          ) : (
-                            'Sync Live Atlassian artifacts to populate the traceability matrix.'
-                          )
-                        ) : (
-                          <>
-                            No records matched{' '}
-                            <strong style={{ color: 'var(--mt-brand-text, #0052cc)' }}>
-                              &ldquo;{searchTerm}&rdquo;
-                            </strong>
-                            .{' '}
-                            {isDemoMode
-                              ? 'Try filtering by Hazard ID (e.g. HAZ-101), Confluence requirement (SRS-104), Jira issue (MED-42), or test key (TEST-88).'
-                              : 'Try filtering by Hazard ID, Confluence SRS title, Jira issue key, assignee, or test key.'}
-                          </>
-                        )}
+                        No records matched{' '}
+                        <strong style={{ color: 'var(--mt-brand-text, #0052cc)' }}>
+                          &ldquo;{searchTerm}&rdquo;
+                        </strong>
+                        .{' '}
+                        {isDemoMode
+                          ? 'Try filtering by Hazard ID (e.g. HAZ-101), Confluence requirement (SRS-104), Jira issue (MED-42), or test key (TEST-88).'
+                          : 'Try filtering by Hazard ID, Confluence SRS title, Jira issue key, assignee, or test key.'}
                       </div>
                     </div>
                     {searchTerm && (
@@ -386,23 +408,24 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
                     {/* 21 CFR Part 11 */}
                     <td style={{ padding: '12px 14px' }}>
                       {(() => {
-                        const hasPriorSig = hasPriorSignature(link.signature);
+                        const badgeState = getSignatureBadgeState(link.signature);
                         return (
                           <>
                             <div
                               style={{
                                 fontSize: 11,
                                 fontWeight: 700,
-                                color: link.signature.isValid
-                                  ? 'var(--mt-success-text, #006644)'
-                                  : hasPriorSig
-                                    ? 'var(--mt-danger-text, #bf2600)'
-                                    : 'var(--mt-warning-text, #974f0c)',
+                                color:
+                                  badgeState === 'valid'
+                                    ? 'var(--mt-success-text, #006644)'
+                                    : badgeState === 'invalidated'
+                                      ? 'var(--mt-danger-text, #bf2600)'
+                                      : 'var(--mt-warning-text, #974f0c)',
                               }}
                             >
-                              {link.signature.isValid
+                              {badgeState === 'valid'
                                 ? '✓ Validated'
-                                : hasPriorSig
+                                : badgeState === 'invalidated'
                                   ? '✗ Invalidated Drift'
                                   : '○ Pending Sign-off'}
                             </div>

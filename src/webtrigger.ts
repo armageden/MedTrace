@@ -3,7 +3,12 @@ import { ComplianceEngine } from './compliance-engine';
 import { SeederService } from './seeder';
 import { LiveIngestionService } from './ingestion';
 import { McpToolService } from './mcp-server';
-import { isMatchedInSuite, probeUnsyncedSafetyIssue, workflowValidatorHandler } from './workflow-validator';
+import {
+  isMatchedInSuite,
+  probeUnsyncedSafetyIssue,
+  unsyncedIssueBlockReason,
+  workflowValidatorHandler,
+} from './workflow-validator';
 import { isForgeRuntime } from './runtime';
 import {
   MAX_TIMESTAMP_AGE_MS,
@@ -61,6 +66,27 @@ function stripTraceLinksResponse(
 ): WebtriggerResponse {
   const { traceLinks: _traceLinks, ...statusSummary } = suite;
   return jsonResponse(200, statusSummary);
+}
+
+/**
+ * Recursively removes human-identifying Part 11 signer fields (`signedBy`, `signedByAccountId`)
+ * from a hazard-lineage response served over the shared-secret webtrigger. Validity status,
+ * timestamps, and seal metadata are preserved so MCP tool consumers can still verify evidence
+ * integrity; the in-app Rovo path keeps signer identity for authorized users.
+ */
+function stripSignerIdentity<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSignerIdentity(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value)) {
+      if (key === 'signedBy' || key === 'signedByAccountId') continue;
+      out[key] = stripSignerIdentity(nested);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 /**
@@ -231,8 +257,15 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
     getHeader(request.headers, 'x-medtrace-nonce') ??
     getHeader(request.headers, 'x-medtrace-event-id');
   const nonceHeader = typeof rawNonce === 'string' ? rawNonce.trim() : '';
+  // A missing nonce is a client contract error (HTTP 400), not a replay: replay classification is
+  // reserved for a nonce that was present and already consumed within TTL.
+  if (!nonceHeader) {
+    return jsonResponse(400, {
+      error: 'Bad Request: Missing x-medtrace-nonce header (single-use nonce is required for replay protection).',
+    });
+  }
   // Disallow `.` and whitespace/control characters so `${timestamp}.${nonce}.${body}` has unambiguous boundaries.
-  if (!nonceHeader || nonceHeader.length > 256 || /[.\s\u0000-\u001f\u007f]/.test(nonceHeader)) {
+  if (nonceHeader.length > 256 || /[.\s\u0000-\u001f\u007f]/.test(nonceHeader)) {
     return jsonResponse(401, {
       error: 'Unauthorized: Missing or invalid x-medtrace-nonce header (1-256 characters, no dots or whitespace).',
     });
@@ -357,7 +390,8 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
           },
           { includeAvailableKeys: false }
         );
-        return jsonResponse(200, result);
+        // Shared-secret path: strip human-identifying signer fields before serving lineage.
+        return jsonResponse(200, stripSignerIdentity(result));
       }
 
       case 'seed': {
@@ -407,11 +441,11 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
 
       case 'verify': {
         const rawPrDiff = typeof body.prDiff === 'string' ? body.prDiff : '';
+        // componentName/issueKey below are silently truncated to bounded lengths (1000/64 chars);
+        // the PR diff truncation is the only one surfaced to the caller via `prDiffTruncated`.
+        const prDiffTruncated = rawPrDiff.length > MAX_WEBTRIGGER_PR_DIFF_CHARS;
         const result = await McpToolService.verifyIecCompliance({
-          prDiff:
-            rawPrDiff.length > MAX_WEBTRIGGER_PR_DIFF_CHARS
-              ? rawPrDiff.slice(0, MAX_WEBTRIGGER_PR_DIFF_CHARS)
-              : rawPrDiff,
+          prDiff: prDiffTruncated ? rawPrDiff.slice(0, MAX_WEBTRIGGER_PR_DIFF_CHARS) : rawPrDiff,
           componentName:
             typeof body.componentName === 'string'
               ? body.componentName.slice(0, 1000)
@@ -421,7 +455,7 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
               ? body.issueKey.trim().slice(0, 64)
               : undefined,
         });
-        return jsonResponse(200, result);
+        return jsonResponse(200, { ...result, ...(prDiffTruncated ? { prDiffTruncated: true } : {}) });
       }
 
       case 'verify-release-gate': {
@@ -475,10 +509,20 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
           Array.isArray(suite.traceLinks) &&
           !(suite.traceLinks.length === 0 && (!issueKey || (suite.totalHazards ?? 0) === 0));
         const matchedInSuite = issueKey ? isMatchedInSuite(issueKey, suite) : false;
-        const safetyProbe =
-          issueKey && isInitialized && !matchedInSuite
-            ? await probeUnsyncedSafetyIssue(issueKey, undefined, { failClosedOnMissingIssue: true })
-            : undefined;
+        let safetyProbe: { isSafetyTaggedIssue: boolean; unsyncedSafetyReason?: string } | undefined;
+        if (issueKey && isInitialized && !matchedInSuite) {
+          const probe = await probeUnsyncedSafetyIssue(issueKey, undefined, {
+            failClosedOnMissingIssue: true,
+          });
+          // Issue-existence oracle neutralization: "issue not found (404)", "exists but not
+          // synced", and "missing from suite" all collapse into ONE generic fail-closed block so
+          // a shared-secret caller cannot infer whether an arbitrary Jira key exists. Only
+          // matched (synced + evaluated) issues keep their real verdicts.
+          safetyProbe = {
+            isSafetyTaggedIssue: true,
+            unsyncedSafetyReason: probe.unsyncedSafetyReason ?? unsyncedIssueBlockReason(issueKey),
+          };
+        }
         const transitionToDone = body.transitionToDone === true;
 
         const gate = ComplianceEngine.evaluateIssueReleaseGate(

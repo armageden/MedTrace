@@ -3,6 +3,7 @@ const assert = require('node:assert');
 const crypto = require('node:crypto');
 const { ComplianceEngine } = require('../dist/compliance-engine');
 const { verifyHmacSignature, mcpWebtriggerHandler, workflowValidatorHandler, rovoActionHandler, setNonceStore, createInMemoryNonceStore, claimNonce } = require('../dist/index');
+const { isMatchedInSuite } = require('../dist/workflow-validator');
 const { SeederService } = require('../dist/seeder');
 const { McpToolService } = require('../dist/mcp-server');
 
@@ -1386,6 +1387,7 @@ test.describe('ComplianceEngine - Extended Invariants, Gate Parity & Exact Blast
     });
 
     try {
+      const paritySuite = await SeederService.getActiveComplianceSuite();
       for (const issueKey of ['MED-42', 'MED-44', 'DOCS-99', undefined]) {
         const wfOutcome = await workflowValidatorHandler(issueKey ? { issue: { key: issueKey } } : {});
         const ts = Date.now().toString();
@@ -1402,8 +1404,24 @@ test.describe('ComplianceEngine - Extended Invariants, Gate Parity & Exact Blast
           body,
         });
         const webOutcome = JSON.parse(webResp.body);
-        assert.strictEqual(webOutcome.result, wfOutcome.result, `Mismatch for issueKey=${issueKey}`);
-        assert.strictEqual(webResp.statusCode, wfOutcome.result ? 200 : 403);
+        // Issue-existence oracle neutralization: an initialized suite hands every unmatched key
+        // (e.g. DOCS-99) the single generic fail-closed block instead of the validator's real
+        // verdict, so a shared-secret caller cannot infer Jira issue existence.
+        const noVerdictUnmatched =
+          issueKey !== undefined &&
+          paritySuite.initialized !== false &&
+          Array.isArray(paritySuite.traceLinks) &&
+          paritySuite.traceLinks.length > 0 &&
+          !isMatchedInSuite(issueKey, paritySuite);
+        if (noVerdictUnmatched) {
+          assert.strictEqual(webOutcome.result, false, `Expected fail-closed block for issueKey=${issueKey}`);
+          assert.strictEqual(webResp.statusCode, 403);
+          assert.match(webOutcome.errorMessage, /not synced in the active compliance suite/);
+          assert.doesNotMatch(webOutcome.errorMessage, /404|was not found/);
+        } else {
+          assert.strictEqual(webOutcome.result, wfOutcome.result, `Mismatch for issueKey=${issueKey}`);
+          assert.strictEqual(webResp.statusCode, wfOutcome.result ? 200 : 403);
+        }
       }
     } finally {
       SeederService.getActiveComplianceSuite = originalGet;
@@ -1531,6 +1549,307 @@ test.describe('AuditLogService - Append-Only Immutability & SHA-256 Chain Verifi
     assert.strictEqual(broken.valid, false);
     assert.strictEqual(broken.brokenAtSeq, 1);
     assert.match(broken.reason, /Tampered payload at seq 1/);
+  });
+});
+
+test.describe('Integrity Core - Automatic Chain Verification, Action Validation, ISO 14971 Matrix & HTTPS SSRF Guard', () => {
+  test.beforeEach(() => {
+    resetInMemoryAuditStorage();
+    setAuditStorageAdapter(null);
+  });
+
+  test.afterEach(() => {
+    setAuditStorageAdapter(null);
+    resetInMemoryAuditStorage();
+  });
+
+  test.it('getAuditLog attaches chainIntegrity metadata and catches a tampered entry (brokenAtSeq set, valid:false)', async () => {
+    const backing = createInMemoryAuditStorageAdapter();
+    let tamperSeq1 = false;
+    setAuditStorageAdapter({
+      getHead: () => backing.getHead(),
+      setHead: (h) => backing.setHead(h),
+      getEntry: async (seq) => {
+        const entry = await backing.getEntry(seq);
+        if (tamperSeq1 && seq === 1 && entry) {
+          return { ...entry, details: { tampered: true } };
+        }
+        return entry;
+      },
+      createEntryImmutable: (seq, entry) => backing.createEntryImmutable(seq, entry),
+    });
+
+    await AuditLogService.append({
+      actorAccountId: 'acc-1',
+      action: 'SEED_DEMO',
+      targetKey: 'DEMO_SUITE',
+      details: { note: 'intact' },
+      authMethod: 'SYSTEM_INIT',
+      timestamp: '2026-11-27T00:00:00.000Z',
+    });
+    await AuditLogService.append({
+      actorAccountId: 'acc-2',
+      action: 'RECORD_TEST_RESULT',
+      targetKey: 'TEST-88',
+      details: { status: 'PASSED' },
+      authMethod: 'FORGE_USER_SESSION',
+      timestamp: '2026-11-27T00:01:00.000Z',
+    });
+
+    const okPage = await AuditLogService.getAuditLog(10);
+    assert.ok(Array.isArray(okPage), 'getAuditLog must keep returning an entries array');
+    assert.strictEqual(okPage.length, 2);
+    assert.strictEqual(okPage.chainIntegrity.valid, true);
+    assert.strictEqual(okPage.chainIntegrity.verifiedThroughSeq, 2);
+    assert.strictEqual(okPage.chainIntegrity.brokenAtSeq, null);
+
+    // Tamper with entry 1 payload on storage read: window verification must report the break
+    // instead of silently returning the page as if the chain were intact.
+    tamperSeq1 = true;
+    const tamperedPage = await AuditLogService.getAuditLog(10);
+    assert.ok(Array.isArray(tamperedPage));
+    assert.strictEqual(tamperedPage.length, 2, 'Entries are still returned; metadata reports honesty');
+    assert.strictEqual(tamperedPage.chainIntegrity.valid, false);
+    assert.strictEqual(tamperedPage.chainIntegrity.brokenAtSeq, 1);
+    assert.strictEqual(tamperedPage.chainIntegrity.verifiedThroughSeq, 0);
+  });
+
+  test.it('getAuditLog reports missing/gapped sequences via brokenAtSeq instead of silently skipping them', async () => {
+    const backing = createInMemoryAuditStorageAdapter();
+    let gapSeq = 0; // 0 = no gap; when set, that seq becomes unreadable through the adapter
+    setAuditStorageAdapter({
+      getHead: () => backing.getHead(),
+      setHead: (h) => backing.setHead(h),
+      getEntry: async (seq) => (seq === gapSeq ? undefined : backing.getEntry(seq)),
+      getEntriesBatch: async (seqs) => {
+        const full = await backing.getEntriesBatch(seqs);
+        if (gapSeq) full.delete(gapSeq);
+        return full;
+      },
+      createEntryImmutable: (seq, entry) => backing.createEntryImmutable(seq, entry),
+    });
+    for (let i = 1; i <= 3; i++) {
+      await AuditLogService.append({
+        actorAccountId: `acc-${i}`,
+        action: 'BIND_ISSUE',
+        targetKey: `HAZ-${i}`,
+        authMethod: 'FORGE_USER_SESSION',
+        timestamp: `2026-11-27T00:0${i}:00.000Z`,
+      });
+    }
+    // Storage read anomaly: seq 2 becomes unreadable while the head still resolves to 3.
+    gapSeq = 2;
+
+    const page = await AuditLogService.getAuditLog(10);
+    assert.ok(Array.isArray(page));
+    assert.strictEqual(page.length, 2, 'Entries 1 and 3 are still returned');
+    assert.strictEqual(page.chainIntegrity.valid, false);
+    assert.strictEqual(page.chainIntegrity.brokenAtSeq, 2, 'The gapped seq itself must be reported');
+    assert.strictEqual(page.chainIntegrity.verifiedThroughSeq, 1);
+  });
+
+  test.it('append rejects unknown audit actions with a clear error and accepts the catalog', async () => {
+    await assert.rejects(
+      () =>
+        AuditLogService.append({
+          actorAccountId: 'acc-1',
+          action: 'FORGED_ACTION',
+          targetKey: 'HAZ-101',
+          authMethod: 'FORGE_USER_SESSION',
+        }),
+      /Unknown audit action/
+    );
+    await assert.rejects(
+      () =>
+        AuditLogService.append({
+          actorAccountId: 'acc-1',
+          action: '',
+          targetKey: 'HAZ-101',
+          authMethod: 'FORGE_USER_SESSION',
+        }),
+      /Unknown audit action/
+    );
+
+    const ok = await AuditLogService.append({
+      actorAccountId: 'acc-1',
+      action: 'SEED_DEMO',
+      targetKey: 'DEMO_SUITE',
+      authMethod: 'SYSTEM_INIT',
+    });
+    assert.strictEqual(ok.seq, 1);
+    assert.strictEqual(ok.action, 'SEED_DEMO');
+  });
+
+  test.it('append refuses to extend a forged or corrupt chain tail (tail recompute guard)', async () => {
+    const backing = createInMemoryAuditStorageAdapter();
+    setAuditStorageAdapter({
+      getHead: () => backing.getHead(),
+      setHead: (h) => backing.setHead(h),
+      getEntry: (seq) => backing.getEntry(seq),
+      getEntriesBatch: (seqs) => backing.getEntriesBatch(seqs),
+      createEntryImmutable: (seq, entry) => backing.createEntryImmutable(seq, entry),
+    });
+
+    const e1 = await AuditLogService.append({
+      actorAccountId: 'acc-1',
+      action: 'SEED_DEMO',
+      targetKey: 'DEMO_SUITE',
+      authMethod: 'SYSTEM_INIT',
+      timestamp: '2026-11-27T00:00:00.000Z',
+    });
+
+    // Attacker writes seq 2 directly into storage with an invalid entryHash (head stays at seq 1).
+    await backing.createEntryImmutable(2, {
+      seq: 2,
+      timestamp: '2026-11-27T00:02:00.000Z',
+      actorAccountId: 'attacker',
+      action: 'PART11_SIGNOFF',
+      targetKey: 'HAZ-101',
+      details: {},
+      prevHash: e1.entryHash,
+      entryHash: 'f'.repeat(64),
+      authMethod: 'PART11_ATTESTATION',
+    });
+
+    await assert.rejects(
+      () =>
+        AuditLogService.append({
+          actorAccountId: 'acc-2',
+          action: 'BIND_ISSUE',
+          targetKey: 'HAZ-101',
+          authMethod: 'FORGE_USER_SESSION',
+        }),
+      /chain corruption/i
+    );
+  });
+
+  test.it('ISO 14971 matrix escalates unmitigated CATASTROPHIC x PROBABLE hazards and stays silent for missing fields', () => {
+    const haz = {
+      id: 'haz-701',
+      key: 'HAZ-701',
+      title: 'Unacceptable Risk Pair Hazard',
+      riskClass: 'CLASS_C',
+      severity: 'CATASTROPHIC',
+      probability: 'PROBABLE',
+      mitigationRequirementId: 'srs-701',
+      status: 'UNVERIFIED_RISK',
+    };
+    const spec = {
+      id: 'srs-701',
+      title: 'SRS-701: Clamp',
+      version: 1,
+      sha256Hash: 'a'.repeat(64),
+      lastSignedHash: 'a'.repeat(64),
+      isSignatureInvalidated: false,
+      contentSnippet: 'Spec',
+      lastUpdated: '2026-11-27T00:00:00Z',
+    };
+    const work = { id: 'med-701', key: 'MED-701', title: 'Implement', status: 'Done', assignee: 'Alice' };
+    const passedTest = {
+      id: 'test-701',
+      testKey: 'TEST-701',
+      title: 'Test',
+      testType: 'Unit Test',
+      status: 'PASSED',
+      executionDate: '2026-11-27T01:00:00Z',
+      evidenceUrl: 'https://ci.example.com/runs/701',
+    };
+    const validSig = {
+      id: 'sig-701',
+      signedBy: 'Dr. Signer',
+      signedAt: '2026-11-27T02:00:00Z',
+      role: 'Clinical Safety Officer',
+      meaning: 'Approval',
+      artifactSha256: 'a'.repeat(64),
+      isValid: true,
+    };
+
+    // Properly mitigated (PASSED test + valid signature): unacceptable pair does NOT fire.
+    const mitigated = ComplianceEngine.evaluateTraceLink(haz, spec, work, passedTest, validSig);
+    assert.strictEqual(mitigated.complianceState, 'VERIFIED');
+    assert.strictEqual(mitigated.violations.length, 0);
+
+    // Unmitigated (test not PASSED): escalate to SAFETY_VIOLATION citing the risk pair.
+    const untested = { ...passedTest, status: 'UNTESTED' };
+    const escalated = ComplianceEngine.evaluateTraceLink(haz, spec, work, untested, validSig);
+    assert.strictEqual(escalated.complianceState, 'SAFETY_VIOLATION');
+    assert.ok(
+      escalated.violations.some((v) => v.includes('ISO 14971 Risk Matrix Violation')),
+      `Expected risk-matrix violation, saw: ${JSON.stringify(escalated.violations)}`
+    );
+    assert.ok(
+      escalated.violations.some((v) => v.includes('CATASTROPHIC x PROBABLE')),
+      'Violation message must cite the severity x probability pair'
+    );
+
+    // Unmitigated via invalid signature (PASSED test, isValid: false) also escalates.
+    const invalidSig = { ...validSig, isValid: false };
+    const escalatedBySig = ComplianceEngine.evaluateTraceLink(haz, spec, work, passedTest, invalidSig);
+    assert.strictEqual(escalatedBySig.complianceState, 'SAFETY_VIOLATION');
+    assert.ok(escalatedBySig.violations.some((v) => v.includes('ISO 14971 Risk Matrix Violation')));
+
+    // CRITICAL x FREQUENT is also in the unacceptable region (score 4x5 = 20).
+    const critFreq = ComplianceEngine.evaluateTraceLink(
+      { ...haz, severity: 'CRITICAL', probability: 'FREQUENT' },
+      spec,
+      work,
+      untested,
+      validSig
+    );
+    assert.strictEqual(critFreq.complianceState, 'SAFETY_VIOLATION');
+    assert.ok(critFreq.violations.some((v) => v.includes('CRITICAL x FREQUENT')));
+
+    // Missing probability: rule silent (only the IEC 62304 Class C test gap remains).
+    const missingProbability = ComplianceEngine.evaluateTraceLink(
+      { ...haz, probability: undefined },
+      spec,
+      work,
+      untested,
+      validSig
+    );
+    assert.strictEqual(missingProbability.complianceState, 'SAFETY_VIOLATION');
+    assert.ok(
+      !missingProbability.violations.some((v) => v.includes('ISO 14971 Risk Matrix')),
+      'Missing probability must keep the matrix rule silent'
+    );
+
+    // Below-threshold pair (DEMO fixture CATASTROPHIC x OCCASIONAL, score 15): silent.
+    const demoPair = ComplianceEngine.evaluateTraceLink(
+      { ...haz, probability: 'OCCASIONAL' },
+      spec,
+      work,
+      passedTest,
+      validSig
+    );
+    assert.strictEqual(demoPair.complianceState, 'VERIFIED');
+    assert.strictEqual(demoPair.violations.length, 0);
+  });
+
+  test.it('validateHttpsUrl rejects loopback/link-local/private hosts and accepts public https URLs', () => {
+    const { validateHttpsUrl } = require('../dist/crypto-utils');
+    const rejectedUrls = [
+      'https://localhost/evidence/run1',
+      'https://LOCALHOST/evidence',
+      'https://127.0.0.1/run1',
+      'https://10.1.2.3/run1',
+      'https://172.16.0.9/run1',
+      'https://172.31.255.254/run1',
+      'https://192.168.1.10/run1',
+      'https://169.254.169.254/latest/meta-data',
+      'https://0.0.0.0/run1',
+      'https://[::1]/run1',
+    ];
+    for (const bad of rejectedUrls) {
+      assert.throws(() => validateHttpsUrl(bad), /loopback|private/i, `Expected rejection for ${bad}`);
+    }
+
+    const okPublic = validateHttpsUrl('https://example.atlassian.net/wiki/spaces/MED/pages/123/SRS');
+    assert.ok(okPublic.startsWith('https://example.atlassian.net/'));
+    // 172.32.0.1 sits outside the 172.16/12 private range and must remain acceptable.
+    assert.strictEqual(
+      validateHttpsUrl('https://172.32.0.1/run1'),
+      'https://172.32.0.1/run1'
+    );
   });
 });
 
@@ -1869,12 +2188,113 @@ test.describe('LiveIngestionService & TeamworkGraphService - Mocked Atlassian Cl
       }
     );
   });
+
+  test.it('confluencePageUpdatedTrigger routes a 404 page fetch through not-found invalidation and persists INVALIDATE baseline updates', async () => {
+    const { PART11_ATTESTATION_PHRASE: PHRASE } = require('../dist/types');
+    const { sha256Hex: sha256 } = require('../dist/crypto-utils');
+    const origSecret = process.env.MEDTRACE_PART11_SECRET;
+    process.env.MEDTRACE_PART11_SECRET = 'notfound-trigger-part11-secret';
+    const kvsMock = createMockForgeKvs();
+    const notFoundResponse = async () => makeJsonResponse(404, { message: 'Page does not exist' });
+    const specBody = '<p>SRS-NF-98304 body</p>';
+    const shaOrig = sha256(specBody);
+    const verifiedLink = ComplianceEngine.evaluateTraceLink(
+      { id: 'haz-nf-1', key: 'HAZ-NF-1', title: 'Not Found Haz', riskClass: 'CLASS_C', mitigationRequirementId: 'srs-nf-98304', status: 'MITIGATED' },
+      { id: 'srs-nf-98304', pageId: '98304', title: 'SRS-NF-98304', version: 1, sha256Hash: shaOrig, lastSignedHash: shaOrig, isSignatureInvalidated: false, contentSnippet: 'signed spec', lastUpdated: '2026-11-24T00:00:00Z' },
+      { id: 'w-nf', key: 'MED-NF-1', title: 'Work NF-1', status: 'Done', assignee: 'Alice' },
+      { id: 't-nf', testKey: 'TST-NF-1', title: 'Test NF-1', testType: 'Unit Test', status: 'PASSED', evidenceUrl: 'https://ci.example/1', executionDate: '2026-11-24T00:00:00Z' },
+      { id: 'sig-nf', signedBy: '', signedAt: '', role: 'QA', meaning: '', artifactSha256: '', isValid: false }
+    );
+    const suite = ComplianceEngine.generateComplianceReport([verifiedLink], 'LIVE', 'Not Found Suite', { initialized: true });
+
+    try {
+      await withForgeMocks(
+        {
+          kvsMock,
+          asAppImpl: () => ({ requestJira: async () => makeJsonResponse(404, {}), requestConfluence: notFoundResponse }),
+          asUserImpl: () => ({
+            requestJira: async (routeObj) => {
+              const r = String(routeObj?.value || routeObj);
+              if (r.includes('/rest/api/3/myself')) {
+                return makeJsonResponse(200, { accountId: 'acc-signer-1', active: true, displayName: 'Signer One' });
+              }
+              return makeJsonResponse(200, {
+                permissions: {
+                  EDIT_ISSUES: { havePermission: true },
+                  ADMINISTER_PROJECTS: { havePermission: true },
+                },
+              });
+            },
+            requestConfluence: notFoundResponse,
+          }),
+          appContext: { installation: { contexts: [{ cloudId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }] } },
+        },
+        async () => {
+          await SeederService.saveComplianceSuite(suite, 0);
+          await SeederService.signOffPart11({
+            hazardKey: 'HAZ-NF-1',
+            specId: 'srs-nf-98304',
+            attestation: {
+              meaning: 'Approved for clinical release',
+              attestationConfirmed: true,
+              attestationChecked: true,
+              attestationPhrase: PHRASE,
+            },
+            actorAccountId: 'acc-signer-1',
+          });
+          const beforeBaseline = await SeederService.getSignedSpecBaseline('srs-nf-98304', 'HAZ-NF-1');
+          assert.ok(beforeBaseline, 'Test precondition: signed baseline must exist');
+          assert.strictEqual(beforeBaseline.invalidatedAt, undefined);
+
+          const triggerRes = await confluencePageUpdatedTrigger({
+            content: { id: '98304' },
+            atlassianId: 'acc-page-deleter',
+          });
+          assert.strictEqual(triggerRes.processed, true, '404 page fetch must be processed via not-found invalidation');
+          assert.deepStrictEqual(triggerRes.affectedHazards, ['HAZ-NF-1']);
+
+          const afterSuite = await SeederService.getActiveComplianceSuite();
+          const link = afterSuite.traceLinks.find((l) => l.spec.pageId === '98304');
+          assert.ok(link, 'Link for the deleted page must remain in the suite');
+          assert.strictEqual(link.signature.isValid, false);
+          assert.strictEqual(link.spec.isSignatureInvalidated, true);
+          assert.match(link.signature.invalidationReason, /no longer exists \(HTTP 404\)/);
+
+          // The signed baseline itself must be invalidated via the INVALIDATE baseline mutation.
+          const afterBaseline = await SeederService.getSignedSpecBaseline('srs-nf-98304', 'HAZ-NF-1');
+          assert.ok(afterBaseline, 'Baseline record must survive invalidation');
+          assert.ok(afterBaseline.invalidatedAt, 'Baseline must carry invalidatedAt after the 404 invalidation');
+          assert.strictEqual(afterBaseline.invalidatedByHash, shaOrig);
+
+          const entries = await AuditLogService.getAuditLog(20);
+          const notFoundEntry = entries.find(
+            (e) => e.action === 'CONFLUENCE_PAGE_DRIFT' && e.details && e.details.reason === 'CONFLUENCE_PAGE_NOT_FOUND'
+          );
+          assert.ok(notFoundEntry, 'Expected CONFLUENCE_PAGE_NOT_FOUND audit entry');
+          assert.deepStrictEqual(notFoundEntry.details.notFoundPageIds, ['98304']);
+        }
+      );
+    } finally {
+      if (origSecret === undefined) delete process.env.MEDTRACE_PART11_SECRET;
+      else process.env.MEDTRACE_PART11_SECRET = origSecret;
+    }
+  });
 });
 
 test.describe('resolverHandler & RBAC Enforcement', () => {
+  const origLocalAuthBypass = process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS;
+
   test.beforeEach(() => {
     resetInMemoryAuditStorage();
     setAuditStorageAdapter(null);
+    // Non-Forge resolver tests below rely on the explicit local auth bypass; production Forge
+    // runtime ignores this variable entirely.
+    process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS = '1';
+  });
+
+  test.afterEach(() => {
+    if (origLocalAuthBypass === undefined) delete process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS;
+    else process.env.MEDTRACE_ALLOW_LOCAL_AUTH_BYPASS = origLocalAuthBypass;
   });
 
   test.it('rejects unauthenticated callers and Jira/Confluence users lacking required permissions', async () => {
@@ -1888,13 +2308,18 @@ test.describe('resolverHandler & RBAC Enforcement', () => {
       {
         kvsMock,
         asUserImpl: () => ({
-          requestJira: async () =>
-            makeJsonResponse(200, {
+          requestJira: async (routeObj) => {
+            const url = String(routeObj?.value_ || routeObj || '');
+            if (url.includes('/rest/api/3/myself')) {
+              return makeJsonResponse(200, { accountId: 'readonly-user', active: true });
+            }
+            return makeJsonResponse(200, {
               permissions: {
                 EDIT_ISSUES: { havePermission: false },
                 ADMINISTER_PROJECTS: { havePermission: false },
               },
-            }),
+            });
+          },
           requestConfluence: async () => makeJsonResponse(403, {}),
         }),
       },
@@ -2372,11 +2797,15 @@ test.describe('Task 1A-Engine: Compliance Rules, Cryptographic Seals, Blast Radi
       assert.strictEqual(uninitVerify.configuredChecksPassed, false);
       assert.strictEqual(uninitVerify.touchesSafetyCriticalCode, false);
       assert.match(uninitVerify.activeViolations[0], /uninitialized/i);
+      assert.ok(Array.isArray(uninitVerify.nextSteps) && uninitVerify.nextSteps.length > 0);
+      assert.ok(typeof uninitVerify.partitionHint === 'string' && uninitVerify.partitionHint.length > 0);
 
       const uninitLineage = await McpToolService.getHazardLineage({ hazardKey: 'HAZ-101' });
       assert.strictEqual(uninitLineage.found, false);
       assert.strictEqual(uninitLineage.initialized, false);
       assert.strictEqual(uninitLineage.datasetMode, 'LIVE');
+      assert.ok(Array.isArray(uninitLineage.nextSteps) && uninitLineage.nextSteps.length > 0);
+      assert.ok(typeof uninitLineage.partitionHint === 'string' && uninitLineage.partitionHint.length > 0);
 
       // 2. Multi-key diff ['MED-43', 'MED-42'] and LIVE keyword suppression
       const cleanLink = ComplianceEngine.evaluateTraceLink(
@@ -2442,6 +2871,9 @@ test.describe('Task 1A-Engine: Compliance Rules, Cryptographic Seals, Blast Radi
       assert.strictEqual(isolatedCleanRes.touchesSafetyCriticalCode, true);
       assert.deepStrictEqual(isolatedCleanRes.graphBlastRadius.blockedWorkItems, []);
       assert.strictEqual(isolatedCleanRes.configuredChecksPassed, true);
+      // Initialized suites never carry uninitialized-partition guidance
+      assert.strictEqual(isolatedCleanRes.nextSteps, undefined);
+      assert.strictEqual(isolatedCleanRes.partitionHint, undefined);
 
       // Multi-key diff with clean key first, blocked key second
       const multiDiffRes = await McpToolService.verifyIecCompliance({
@@ -2530,10 +2962,15 @@ test.describe('Task 1A-Engine: Compliance Rules, Cryptographic Seals, Blast Radi
         {
           kvsMock,
           asUserImpl: () => ({
-            requestJira: async () =>
-              makeJsonResponse(200, {
+            requestJira: async (routeObj) => {
+              const url = String(routeObj?.value_ || routeObj || '');
+              if (url.includes('/rest/api/3/myself')) {
+                return makeJsonResponse(200, { accountId: 'acc-ok', active: true });
+              }
+              return makeJsonResponse(200, {
                 permissions: { BROWSE_PROJECTS: { havePermission: true } },
-              }),
+              });
+            },
             requestConfluence: async () => makeJsonResponse(200, { accountId: 'acc-ok' }),
           }),
         },

@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { invokeResolver } from '../bridge';
-import { verifyAuditChainBounded } from '../auditVerify';
+import { isAuditChainVerification, isAuditLogEntry, verifyAuditChainBounded } from '../auditVerify';
 import { useDialogA11y } from '../hooks/useDialogA11y';
-import { getErrorMessage, getSafeHttpsUrl, hasPriorSignature } from '../utils';
+import {
+  getErrorMessage,
+  getSafeHttpsUrl,
+  hasPriorSignature,
+  normalizeAuditLogResponse,
+} from '../utils';
 import { AuditChainVerification, AuditLogEntry, ComplianceSummary } from '../types';
 import {
   X,
@@ -73,6 +78,7 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
   const dialogRef = useRef<HTMLDivElement>(null);
   const [auditVerification, setAuditVerification] = useState<AuditChainVerification | null>(null);
   const [auditLogEntries, setAuditLogEntries] = useState<AuditLogEntry[]>([]);
+  const [auditScanCapped, setAuditScanCapped] = useState(false);
   const [isLoadingAudit, setIsLoadingAudit] = useState<boolean>(false);
   const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
   const [auditRetryNonce, setAuditRetryNonce] = useState(0);
@@ -86,19 +92,26 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
     setIsLoadingAudit(true);
     setAuditLoadError(null);
 
+    const cleanProjectKey = projectKey?.trim().toUpperCase() || undefined;
+    const projectFilter =
+      cleanProjectKey && summary.datasetMode === 'LIVE' ? { projectKey: cleanProjectKey } : {};
+
     Promise.all([
       verifyAuditChainBounded(() => cancelled),
-      invokeResolver('getAuditLog', { limit: 200 }),
+      invokeResolver('getAuditLog', { limit: 200, ...projectFilter }),
     ])
       .then(([verifyRes, logRes]) => {
         if (cancelled) return;
+        const logPage = normalizeAuditLogResponse(logRes);
         setAuditVerification(verifyRes ?? null);
-        setAuditLogEntries(Array.isArray(logRes) ? logRes : []);
+        setAuditLogEntries(logPage.entries);
+        setAuditScanCapped(logPage.scanCapped);
       })
       .catch((err) => {
         if (cancelled) return;
         setAuditVerification(null);
         setAuditLogEntries([]);
+        setAuditScanCapped(false);
         setAuditLoadError(
           getErrorMessage(
             err,
@@ -115,28 +128,34 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, auditRetryNonce]);
+  }, [isOpen, auditRetryNonce, projectKey, summary.datasetMode]);
 
   if (!isOpen) return null;
 
   const modePrefix = summary.datasetMode.toLowerCase();
   const cleanProjectKey = projectKey?.trim().toUpperCase() || undefined;
   const isProjectScoped = Boolean(cleanProjectKey && summary.datasetMode === 'LIVE');
+  const usableAuditVerification =
+    auditVerification && isAuditChainVerification(auditVerification) ? auditVerification : null;
+  const auditVerificationUnavailable = Boolean(auditVerification) && !usableAuditVerification;
   const auditTotalEntries = isProjectScoped
     ? auditLogEntries.length
-    : auditVerification?.totalEntries ?? summary.auditEntryCount ?? auditLogEntries.length;
+    : usableAuditVerification?.totalEntries ?? summary.auditEntryCount ?? auditLogEntries.length;
   const auditGlobalTotalEntries =
-    auditVerification?.totalEntries ?? summary.auditEntryCount ?? auditLogEntries.length;
+    usableAuditVerification?.totalEntries ?? summary.auditEntryCount ?? auditLogEntries.length;
+  // Ledger completeness now comes from the explicit scanCapped flag (global scope falls back
+  // to the explicit verified total comparison) instead of the old "full 200-entry page"
+  // heuristic, which miscounted server-filtered project listings.
   const auditLedgerTruncated = Boolean(
-    auditVerification &&
-      (isProjectScoped
-        ? auditLogEntries.length >= 200 && auditVerification.totalEntries > auditLogEntries.length
-        : auditVerification.totalEntries > auditLogEntries.length)
+    auditScanCapped ||
+      (!isProjectScoped &&
+        usableAuditVerification &&
+        usableAuditVerification.totalEntries > auditLogEntries.length)
   );
 
   const handleDownloadJson = () => {
     const verificationSnapshot =
-      auditVerification ?? (auditLoadError ? { error: auditLoadError } : null);
+      usableAuditVerification ?? (auditLoadError ? { error: auditLoadError } : null);
     const payload = {
       exportMetadata: {
         exportedAt: new Date().toISOString(),
@@ -168,12 +187,12 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
   const handleDownloadCsv = () => {
     const auditChainStatus = auditLoadError
       ? `ERROR: ${auditLoadError}`
-      : auditVerification
-        ? String(auditVerification.valid)
+      : usableAuditVerification
+        ? String(usableAuditVerification.valid)
         : isLoadingAudit
           ? 'LOADING'
           : 'UNKNOWN';
-    const auditHeadHash = auditVerification?.headHash ?? summary.auditHeadHash ?? '';
+    const auditHeadHash = usableAuditVerification?.headHash ?? summary.auditHeadHash ?? '';
     const blockingReasonsText = (summary.blockingReasons || []).join('; ');
     const auditLogSummaryText = auditLogEntries
       .map((entry) => `#${entry.seq}:${entry.action}:${entry.targetKey}`)
@@ -360,6 +379,8 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
             <button
               type="button"
               onClick={() => window.print()}
+              disabled={isLoadingAudit}
+              title={isLoadingAudit ? 'Waiting for audit hash chain verification...' : undefined}
               className="mt-btn"
               style={{
                 padding: '6px 10px',
@@ -477,11 +498,14 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
               <br />
               Generated: {formatSafeTimestamp(summary.lastAuditTimestamp)} | Audit Ledger Entries:{' '}
               <b>{auditTotalEntries}</b>
-              {(auditVerification?.headHash || summary.auditHeadHash) && (
+              {(usableAuditVerification?.headHash || summary.auditHeadHash) && (
                 <span>
                   {' '}
                   | Head Hash:{' '}
-                  <code>{(auditVerification?.headHash ?? summary.auditHeadHash ?? '').slice(0, 16)}...</code>
+                  <code>
+                    {(usableAuditVerification?.headHash ?? summary.auditHeadHash ?? '').slice(0, 16)}
+                    ...
+                  </code>
                 </span>
               )}
             </div>
@@ -568,18 +592,38 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
                 </button>
               </div>
             )}
-            {auditVerification && (
+            {auditVerificationUnavailable && (
+              <div
+                role="status"
+                style={{
+                  marginTop: 8,
+                  padding: '8px 10px',
+                  borderRadius: 4,
+                  background: 'var(--mt-warning-bg)',
+                  border: '1px solid var(--mt-warning-border)',
+                  color: 'var(--mt-warning-text)',
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                Verification unavailable — the backend returned a malformed hash-chain verification
+                payload. Treat the audit chain as unverified and retry.
+              </div>
+            )}
+            {usableAuditVerification && (
               <div
                 style={{
                   padding: '10px 12px',
                   borderRadius: 6,
-                  background: auditVerification.valid
+                  background: usableAuditVerification.valid
                     ? 'var(--mt-success-bg)'
                     : 'var(--mt-danger-bg)',
                   border: `1px solid ${
-                    auditVerification.valid ? 'var(--mt-success-border)' : 'var(--mt-danger-border)'
+                    usableAuditVerification.valid
+                      ? 'var(--mt-success-border)'
+                      : 'var(--mt-danger-border)'
                   }`,
-                  color: auditVerification.valid
+                  color: usableAuditVerification.valid
                     ? 'var(--mt-success-text)'
                     : 'var(--mt-danger-text)',
                   fontSize: 11,
@@ -591,34 +635,36 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
-                  {auditVerification.valid ? (
+                  {usableAuditVerification.valid ? (
                     <ShieldCheck size={15} aria-hidden="true" />
                   ) : (
                     <ShieldAlert size={15} aria-hidden="true" />
                   )}
                   <span>
-                    {auditVerification.valid
-                      ? auditVerification.truncated
+                    {usableAuditVerification.valid
+                      ? usableAuditVerification.truncated
                         ? `HASH CHAIN PARTIALLY VERIFIED (${
-                            auditVerification.verifiedToSeq ?? auditVerification.windowEntryCount ?? 0
-                          } of ${auditVerification.totalEntries} entries)`
-                        : `HASH CHAIN VERIFIED (${auditVerification.totalEntries} entries)`
+                            usableAuditVerification.verifiedToSeq ??
+                            usableAuditVerification.windowEntryCount ??
+                            0
+                          } of ${usableAuditVerification.totalEntries} entries)`
+                        : `HASH CHAIN VERIFIED (${usableAuditVerification.totalEntries} entries)`
                       : `CHAIN INTEGRITY FAILURE${
-                          auditVerification.brokenAtSeq
-                            ? ` AT SEQ #${auditVerification.brokenAtSeq}`
+                          usableAuditVerification.brokenAtSeq
+                            ? ` AT SEQ #${usableAuditVerification.brokenAtSeq}`
                             : ''
                         }`}
                   </span>
                 </div>
                 <span style={{ fontFamily: 'monospace', fontSize: 10 }}>
-                  Head: {auditVerification.headHash.slice(0, 20)}...
+                  Head: {usableAuditVerification.headHash.slice(0, 20)}...
                 </span>
-                {auditVerification.reason && (
-                  <div style={{ width: '100%', fontSize: 11 }}>{auditVerification.reason}</div>
+                {usableAuditVerification.reason && (
+                  <div style={{ width: '100%', fontSize: 11 }}>{usableAuditVerification.reason}</div>
                 )}
               </div>
             )}
-            {isProjectScoped && auditVerification && !auditLedgerTruncated && auditGlobalTotalEntries > auditLogEntries.length && (
+            {isProjectScoped && usableAuditVerification && !auditLedgerTruncated && auditGlobalTotalEntries > auditLogEntries.length && (
               <div
                 role="status"
                 style={{
@@ -638,7 +684,27 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
                 entries).
               </div>
             )}
-            {auditLedgerTruncated && auditVerification && (
+            {auditScanCapped && (
+              <div
+                role="status"
+                style={{
+                  marginTop: 8,
+                  padding: '8px 10px',
+                  borderRadius: 4,
+                  background: 'var(--mt-warning-bg)',
+                  border: '1px solid var(--mt-warning-border)',
+                  color: 'var(--mt-warning-text)',
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                Listing capped — older entries exist. This export includes the most recent{' '}
+                {auditLogEntries.length} audit{' '}
+                {auditLogEntries.length === 1 ? 'entry' : 'entries'}; older entries exist but were
+                not scanned.
+              </div>
+            )}
+            {auditLedgerTruncated && usableAuditVerification && (
               <div
                 role="status"
                 style={{
@@ -653,16 +719,18 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
                 }}
               >
                 {isProjectScoped
-                  ? `Export includes the most recent ${auditLogEntries.length} project-scoped audit entries (global hash chain holds ${auditVerification.totalEntries} total entries). Hash-chain verification above covers all ${auditVerification.totalEntries} entries.`
-                  : `Export includes the most recent ${auditLogEntries.length} of ${auditVerification.totalEntries} audit entries. Hash-chain verification above covers all ${auditVerification.totalEntries} entries.`}
+                  ? `Export includes the most recent ${auditLogEntries.length} project-scoped audit entries (global hash chain holds ${usableAuditVerification.totalEntries} total entries). Hash-chain verification above covers all ${usableAuditVerification.totalEntries} entries.`
+                  : `Export includes the most recent ${auditLogEntries.length} of ${usableAuditVerification.totalEntries} audit entries. Hash-chain verification above covers all ${usableAuditVerification.totalEntries} entries.`}
               </div>
             )}
           </div>
 
-          <table
-            aria-label="Traceability evidence matrix"
-            style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, marginBottom: 24 }}
-          >
+          {/* Horizontal scroll wrapper keeps the 6-column matrix readable in narrow panels */}
+          <div style={{ overflowX: 'auto', marginBottom: 24 }}>
+            <table
+              aria-label="Traceability evidence matrix"
+              style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}
+            >
             <thead>
               <tr
                 style={{
@@ -775,7 +843,8 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
                 );
               })}
             </tbody>
-          </table>
+            </table>
+          </div>
 
           <div
             style={{
@@ -848,41 +917,46 @@ export const FdaExportModal: React.FC<FdaExportModalProps> = ({
                 No audit log entries recorded.
               </div>
             ) : (
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 10 }}>
-                <thead>
-                  <tr
-                    style={{
-                      background: 'var(--mt-bg-page)',
-                      color: 'var(--mt-text-secondary)',
-                      textAlign: 'left',
-                      borderBottom: '1px solid var(--mt-border)',
-                    }}
-                  >
-                    <th style={{ padding: '6px 8px' }}>Seq</th>
-                    <th style={{ padding: '6px 8px' }}>Timestamp</th>
-                    <th style={{ padding: '6px 8px' }}>Action</th>
-                    <th style={{ padding: '6px 8px' }}>Target</th>
-                    <th style={{ padding: '6px 8px' }}>Actor</th>
-                    <th style={{ padding: '6px 8px' }}>Entry Hash</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[...auditLogEntries].reverse().map((entry) => (
-                    <tr key={entry.seq} style={{ borderBottom: '1px solid var(--mt-border-subtle)' }}>
-                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>#{entry.seq}</td>
-                      <td style={{ padding: '6px 8px', whiteSpace: 'nowrap' }}>{entry.timestamp}</td>
-                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>{entry.action}</td>
-                      <td style={{ padding: '6px 8px' }}>{entry.targetKey}</td>
-                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                        {entry.actorAccountId}
-                      </td>
-                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                        {entry.entryHash.slice(0, 12)}...
-                      </td>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 10 }}>
+                  <thead>
+                    <tr
+                      style={{
+                        background: 'var(--mt-bg-page)',
+                        color: 'var(--mt-text-secondary)',
+                        textAlign: 'left',
+                        borderBottom: '1px solid var(--mt-border)',
+                      }}
+                    >
+                      <th style={{ padding: '6px 8px' }}>Seq</th>
+                      <th style={{ padding: '6px 8px' }}>Timestamp</th>
+                      <th style={{ padding: '6px 8px' }}>Action</th>
+                      <th style={{ padding: '6px 8px' }}>Target</th>
+                      <th style={{ padding: '6px 8px' }}>Actor</th>
+                      <th style={{ padding: '6px 8px' }}>Entry Hash</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {[...auditLogEntries].reverse().map((entry, idx) => (
+                      <tr
+                        key={isAuditLogEntry(entry) ? entry.seq : `malformed-${idx}`}
+                        style={{ borderBottom: '1px solid var(--mt-border-subtle)' }}
+                      >
+                        <td style={{ padding: '6px 8px', fontWeight: 700 }}>#{entry.seq}</td>
+                        <td style={{ padding: '6px 8px', whiteSpace: 'nowrap' }}>{entry.timestamp}</td>
+                        <td style={{ padding: '6px 8px', fontWeight: 700 }}>{entry.action}</td>
+                        <td style={{ padding: '6px 8px' }}>{entry.targetKey}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                          {entry.actorAccountId}
+                        </td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                          {isAuditLogEntry(entry) ? `${entry.entryHash.slice(0, 12)}...` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </div>

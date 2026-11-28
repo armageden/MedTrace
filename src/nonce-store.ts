@@ -8,6 +8,12 @@ export const MAX_TIMESTAMP_AGE_MS = 300_000;
 /** Maximum accepted future clock skew for signed webtrigger request timestamps in milliseconds. */
 export const MAX_FUTURE_SKEW_MS = 30_000;
 
+/** In-memory store size above which expired nonce records are lazily pruned on access. */
+export const IN_MEMORY_NONCE_PRUNE_THRESHOLD = 1000;
+
+/** Hard cap on in-memory nonce records; the oldest-stored records are evicted beyond it. */
+export const IN_MEMORY_NONCE_HARD_CAP = 5000;
+
 /**
  * Replay-protection nonce TTL in milliseconds (`MAX_TIMESTAMP_AGE_MS + MAX_FUTURE_SKEW_MS + 60_000`).
  * Rounds up to 7 minutes (`420s`) in Forge KVS so a future-skewed request cannot outlive its nonce.
@@ -55,7 +61,11 @@ export const kvsNonceStore: NonceStore = {
     return (await kvs.get(toKvsNonceKey(key))) as NonceRecord | undefined;
   },
   set: async (key: string, val: NonceRecord): Promise<void> => {
-    await kvs.set(toKvsNonceKey(key), { consumedAt: val.consumedAt });
+    // set() keeps claim()'s minute-TTL semantics (defaulting to NONCE_TTL_MS) so nonce records
+    // can never accumulate in Forge KVS without an expiry bound.
+    await kvs.set(toKvsNonceKey(key), { consumedAt: val.consumedAt }, {
+      ttl: { value: toKvsTtlMinutes(NONCE_TTL_MS), unit: 'MINUTES' },
+    });
   },
   delete: async (key: string): Promise<void> => {
     await kvs.delete(toKvsNonceKey(key));
@@ -100,9 +110,23 @@ export function createInMemoryNonceStore(): NonceStore {
     assertValidTtlMs(ttlMs);
     const storageKey = toKvsNonceKey(key);
     const now = Date.now();
-    if (store.size > 1000) {
+    if (store.size > IN_MEMORY_NONCE_PRUNE_THRESHOLD) {
+      // Bound in-memory growth: drop expired records first, then hard-cap the store by evicting
+      // the oldest-stored records so a flood of unique nonces cannot exhaust memory unboundedly.
+      const expiredKeys: string[] = [];
       for (const [k, rec] of store.entries()) {
         if (now - rec.storedAt >= ttlMs) {
+          expiredKeys.push(k);
+        }
+      }
+      for (const k of expiredKeys) {
+        store.delete(k);
+      }
+      if (store.size > IN_MEMORY_NONCE_HARD_CAP) {
+        const overflow = Array.from(store.entries())
+          .sort((a, b) => a[1].storedAt - b[1].storedAt)
+          .slice(0, store.size - IN_MEMORY_NONCE_HARD_CAP);
+        for (const [k] of overflow) {
           store.delete(k);
         }
       }
@@ -124,6 +148,8 @@ export function createInMemoryNonceStore(): NonceStore {
       return existing ? { consumedAt: existing.consumedAt } : undefined;
     },
     set: async (key: string, val: NonceRecord): Promise<void> => {
+      // TTL semantics mirror claim(): the record expires `ttlMs` after its consumption timestamp,
+      // so claims treat set()-seeded records with an old `consumedAt` as already expired.
       store.set(toKvsNonceKey(key), { consumedAt: val.consumedAt, storedAt: val.consumedAt });
     },
     delete: async (key: string): Promise<void> => {

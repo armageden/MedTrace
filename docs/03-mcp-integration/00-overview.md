@@ -11,14 +11,15 @@ The `rovo:mcp` module exposes the Rovo actions below to remote MCP clients throu
 ## Files
 
 - [live-sync.md](./live-sync.md) — MCP stdio server (`mcp-server/index.mjs` v1.1.0), Rovo actions (`src/mcp-server.ts`), HMAC-SHA256 webtrigger transport (`src/index.ts`), SHA-256 nonce replay store (`src/nonce-store.ts`), tool input/error contracts, and IDE client setup.
-- [hosted-mcp-verification.md](./hosted-mcp-verification.md) — Judge-grade external hosted `rovo:mcp` OAuth/tool verification workflow, product-partition caveats, and future `app.rovo` manifest compatibility guardrails.
-- [mcp-server/README.md](../../mcp-server/README.md) — Standalone quickstart for running the local MCP stdio bridge.
+- [hosted-mcp-verification.md](./hosted-mcp-verification.md) — Judge-grade external hosted `rovo:mcp` OAuth/tool verification workflow, hosted MCP read + write quickstart, product-partition caveats, and future `app.rovo` manifest compatibility guardrails.
+- [mcp-server/skills/medtrace-regulatory-auditor/SKILL.md](../../mcp-server/skills/medtrace-regulatory-auditor/SKILL.md) — Bundled open-source third-party agent skill (hosted MCP + stdio setup, `rovo:mcp` tool catalog, audit workflow, honest boundaries) for agents that accept skill.md files.
+- [mcp-server/README.md](../../mcp-server/README.md) — Standalone quickstart for running the local MCP stdio bridge, plus the third-party agent skill section.
 
 ## Tool & Action Surface
 
 | MCP Stdio Tool (`mcp-server/index.mjs`) | Rovo Action (`manifest.yml` / `src/mcp-server.ts`) | Webtrigger Method / Action (`src/index.ts`) | Inputs & Behavior |
 |---|---|---|---|
-| `medtrace_get_hazard_lineage` | `get-hazard-lineage-action` | `POST` (`action: "get-hazard-lineage"`) | Optional `hazardKey` or `issueKey`. Returns a reduced project summary or a matching lineage, not the raw full suite. Optional `confluencePageOwners` enrichment (`includeSpecOwners: true`) is disabled in production while `read:graph:*` scopes are omitted from `manifest.yml`. |
+| `medtrace_get_hazard_lineage` | `get-hazard-lineage-action` | `POST` (`action: "get-hazard-lineage"`) | Optional `hazardKey` or `issueKey`. Returns a reduced project summary or a matching lineage, not the raw full suite. The former opt-in `confluencePageOwners` spec-owner enrichment was removed entirely (dead code) after `read:graph:*` scopes were dropped from `manifest.yml`. |
 | `medtrace_verify_iec_compliance` | `verify-iec-compliance-action` | `POST` (`action: "verify"`) | Optional `prDiff`, `componentName`, `issueKey`. Computes multi-trigger BFS blast radius (`ComplianceEngine.computeMultiBlastRadius`). |
 | `medtrace_remediate_safety_gap` | — | `POST` (`action: "remediate"`) | Required `hazardKey`, `simulate: true`, `attestationConfirmed: true`; optional `meaning`. Demo-only (HTTP `403` in `LIVE` mode). |
 | — | — | `POST` (`action: "verify-release-gate"`) | Optional `issueKey`, `requireLiveMode` (`boolean`), `transitionToDone` (`boolean`). Enforces `ComplianceEngine.evaluateIssueReleaseGate` for CI release gates ([medtrace-release-gate.yml](../../.github/workflows/medtrace-release-gate.yml)); `transitionToDone: true` applies the transition-aware rule (including links matched by `reverificationTaskKey`). |

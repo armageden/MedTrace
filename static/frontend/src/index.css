@@ -25,6 +25,7 @@
   --mt-warning-bg: var(--ds-background-warning, #fffae6);
   --mt-warning-border: var(--ds-border-warning, #ffe380);
   --mt-warning-text: var(--ds-text-warning, #974f0c);
+  --mt-warning-bold: var(--ds-background-warning-bold, #ff8b00);
   --mt-backdrop: var(--ds-blanket, rgba(9, 30, 66, 0.54));
   --mt-backdrop-subtle: var(--ds-blanket, rgba(9, 30, 66, 0.25));
 }
@@ -350,6 +351,7 @@ textarea:focus-visible,
     --mt-warning-bg: #fffae6;
     --mt-warning-border: #ffe380;
     --mt-warning-text: #974f0c;
+    --mt-warning-bold: #ff8b00;
     --mt-backdrop: transparent;
     --mt-backdrop-subtle: transparent;
   }

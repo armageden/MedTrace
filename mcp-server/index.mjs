@@ -14,6 +14,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const SERVER_NAME = 'medtrace-mcp-server';
 export const SERVER_VERSION = '1.1.0';
+// MCP initialize negotiation: echo the client's requested version when supported,
+// otherwise respond with the server's newest supported version (ordered newest-first).
+export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const MIN_REQUEST_TIMEOUT_MS = 1_000;
 export const MAX_REQUEST_TIMEOUT_MS = 60_000;
@@ -447,6 +450,38 @@ function jsonRpcError(id, code, message) {
 }
 
 /**
+ * -32602 guard shared by all tools: every argument the tool schema declares as a string must
+ * actually be a string when supplied. Silently coercing or dropping non-string values (the
+ * previous verify/lineage behavior) would misrepresent the caller's intent, so all three tools
+ * now reject them consistently, matching `medtrace_remediate_safety_gap`'s local enforcement.
+ */
+function invalidStringArgMessage(args, argNames) {
+  for (const argName of argNames) {
+    const value = args[argName];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return `Invalid params: ${argName} must be a string when provided.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates that a successful webtrigger response body is a plain JSON object; null arrays,
+ * or scalar payloads are treated as malformed upstream output rather than passed through.
+ */
+function assertPlainCloudResponse(id, cloudResp, malformedError) {
+  if (!isPlainObject(cloudResp.data)) {
+    return cloudErrorResult(id, {
+      ok: false,
+      status: 502,
+      error: malformedError,
+      data: cloudResp.data,
+    });
+  }
+  return null;
+}
+
+/**
  * Processes a parsed JSON-RPC 2.0 request or notification object.
  */
 export async function handleMessage(message) {
@@ -490,11 +525,14 @@ export async function handleMessage(message) {
   const params = message.params;
 
   if (method === 'initialize') {
+    const requestedVersion = isPlainObject(params) ? String(params.protocolVersion ?? '').trim() : '';
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: '2024-11-05',
+        protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+          ? requestedVersion
+          : SUPPORTED_PROTOCOL_VERSIONS[0],
         capabilities: {
           tools: {},
         },
@@ -537,6 +575,10 @@ export async function handleMessage(message) {
     const args = params.arguments ?? {};
 
     if (name === 'medtrace_get_hazard_lineage') {
+      const badArg = invalidStringArgMessage(args, ['hazardKey', 'issueKey']);
+      if (badArg) {
+        return jsonRpcError(id, -32602, badArg);
+      }
       const cloudResp = await signedCloudRequest('POST', {
         action: 'get-hazard-lineage',
         hazardKey: typeof args.hazardKey === 'string' ? args.hazardKey : undefined,
@@ -545,13 +587,13 @@ export async function handleMessage(message) {
       if (!cloudResp.ok) {
         return cloudErrorResult(id, cloudResp);
       }
-      if (!isPlainObject(cloudResp.data)) {
-        return cloudErrorResult(id, {
-          ok: false,
-          status: 502,
-          error: 'Malformed hazard lineage response from Forge webtrigger.',
-          data: cloudResp.data,
-        });
+      const malformed = assertPlainCloudResponse(
+        id,
+        cloudResp,
+        'Malformed hazard lineage response from Forge webtrigger.'
+      );
+      if (malformed) {
+        return malformed;
       }
 
       return {
@@ -573,6 +615,10 @@ export async function handleMessage(message) {
     }
 
     if (name === 'medtrace_verify_iec_compliance') {
+      const badArg = invalidStringArgMessage(args, ['prDiff', 'componentName', 'issueKey']);
+      if (badArg) {
+        return jsonRpcError(id, -32602, badArg);
+      }
       const cloudResp = await signedCloudRequest('POST', {
         action: 'verify',
         prDiff: typeof args.prDiff === 'string' ? args.prDiff : undefined,
@@ -583,17 +629,41 @@ export async function handleMessage(message) {
       if (!cloudResp.ok) {
         return cloudErrorResult(id, cloudResp);
       }
+      const malformed = assertPlainCloudResponse(
+        id,
+        cloudResp,
+        'Malformed IEC compliance verification response from Forge webtrigger.'
+      );
+      if (malformed) {
+        return malformed;
+      }
 
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(cloudResp.data, null, 2) }],
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                // Source label + pass-through of the full verify payload; prDiffTruncated is
+                // surfaced verbatim from the webtrigger response when the PR diff was capped.
+                { source: formatSourceLabel(cloudResp.data.datasetMode), ...cloudResp.data },
+                null,
+                2
+              ),
+            },
+          ],
         },
       };
     }
 
     if (name === 'medtrace_remediate_safety_gap') {
+      // Consistent -32602 for non-string string-typed args (hazardKey/meaning), then required checks.
+      const badArgType = invalidStringArgMessage(args, ['hazardKey', 'meaning']);
+      if (badArgType) {
+        return jsonRpcError(id, -32602, badArgType);
+      }
       const hazardKey = typeof args.hazardKey === 'string' ? args.hazardKey.trim() : '';
       if (!hazardKey) {
         return jsonRpcError(id, -32602, 'Invalid params: hazardKey is required.');
@@ -634,9 +704,19 @@ export async function handleMessage(message) {
       if (!cloudResp.ok) {
         return cloudErrorResult(id, cloudResp);
       }
+      const malformed = assertPlainCloudResponse(
+        id,
+        cloudResp,
+        'Malformed remediation response from Forge webtrigger.'
+      );
+      if (malformed) {
+        return malformed;
+      }
 
-      const summary = cloudResp.data?.summary;
-      const datasetMode = summary?.datasetMode ?? 'DEMO';
+      // Honest remediation flag: the tool may only claim `remediated: true` when the backend
+      // actually returned a suite summary proving the simulated remediation was committed.
+      const summary = isPlainObject(cloudResp.data.summary) ? cloudResp.data.summary : undefined;
+      const datasetMode = summary?.datasetMode;
 
       return {
         jsonrpc: '2.0',
@@ -648,10 +728,10 @@ export async function handleMessage(message) {
               text: JSON.stringify(
                 {
                   source: formatSourceLabel(datasetMode),
-                  datasetMode,
-                  remediated: true,
+                  ...(datasetMode !== undefined ? { datasetMode } : {}),
+                  remediated: summary !== undefined,
                   hazardKey,
-                  summary,
+                  ...(summary !== undefined ? { summary } : {}),
                 },
                 null,
                 2
@@ -662,7 +742,8 @@ export async function handleMessage(message) {
       };
     }
 
-    return jsonRpcError(id, -32601, `Unknown tool: ${name}`);
+    // MCP tools spec: unknown tool is an Invalid params error (-32602), not Method not found.
+    return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
   }
 
   return jsonRpcError(id, -32601, `Unsupported method: ${method}`);

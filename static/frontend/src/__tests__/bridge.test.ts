@@ -188,4 +188,31 @@ describe('FE-01: Runtime-safe lazy Forge bridge and typed resolver client', () =
     await expect(enableForgeTheme()).resolves.toBe(false);
     await expect(getForgeContext()).resolves.toBeNull();
   });
+
+  it('rejects a hung resolver call with ResolverTimeoutError after the 45s client timeout', async () => {
+    vi.useFakeTimers();
+    installMockBridge(() => new Promise(() => {}));
+
+    const { _resetBridgeCacheForTests, invokeResolver, ResolverTimeoutError } = await import(
+      '../bridge'
+    );
+    _resetBridgeCacheForTests();
+
+    try {
+      const pending = invokeResolver('getComplianceSuite');
+      let rejection: unknown;
+      pending.catch((err: unknown) => {
+        rejection = err;
+      });
+
+      await vi.advanceTimersByTimeAsync(45_000);
+
+      expect(rejection).toBeInstanceOf(ResolverTimeoutError);
+      const err = rejection as Error;
+      expect(err.name).toBe('ResolverTimeoutError');
+      expect(err.message).toBe('MedTrace request timed out — please retry');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
