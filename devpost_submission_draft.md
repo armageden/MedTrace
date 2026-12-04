@@ -13,7 +13,7 @@
 * **Bonus Prize:** Best app with Atlassian MCP
 
 ## Demo Video
-[PASTE PUBLIC YOUTUBE URL HERE — upload video-shots/medtrace-demo-final.mp4]
+https://youtu.be/op_GYIPrf_M
 
 ## Inspiration
 In regulated medical-device software engineering (IEC 62304, ISO 14971, FDA 21 CFR Part 11), editing a single clinical threshold in Confluence invalidates prior sign-offs and requires re-verifying downstream hazards, Jira work items, and verification tests. Take a real infusion-pump spec: when a single bolus-delivery threshold is edited, every approval signed against the old value is suddenly stale — and nothing in Jira stops that work from being closed. Yet engineering teams still maintain traceability matrices in static spreadsheets that drift out of date while developers transition Jira issues to **Done**. MedTrace turns Jira, Confluence, and Rovo into a live traceability and release-gate system built natively on Atlassian Forge.
