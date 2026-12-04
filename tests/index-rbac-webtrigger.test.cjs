@@ -781,8 +781,11 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
             callerMode: 'USER',
           });
 
-          // 4) Cross-project issueKey overrides rejected on bindIssueToHazard, queryGraphContext, simulateTransition
-          for (const fnKey of ['bindIssueToHazard', 'queryGraphContext', 'simulateTransition']) {
+          // 4) Cross-project issueKey overrides rejected on bindIssueToHazard and queryGraphContext.
+          // simulateTransition is excluded: against the seeded DEMO suite the DEMO pass-through
+          // returns the intentional fail-closed DEMO refusal (see FE/BE gate test below) instead of
+          // crashing with a cross-project RBAC error; LIVE suites keep full IDOR enforcement.
+          for (const fnKey of ['bindIssueToHazard', 'queryGraphContext']) {
             await assert.rejects(
               () =>
                 resolverHandler(
@@ -799,8 +802,11 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
             );
           }
 
-          // 5) Unauthorized issueKey (SEC-5) fails even in globalPage context
-          for (const fnKey of ['bindIssueToHazard', 'queryGraphContext', 'simulateTransition']) {
+          // 5) Unauthorized issueKey (SEC-5) fails even in globalPage context.
+          // simulateTransition is excluded: with the active DEMO suite the DEMO pass-through
+          // surfaces the intentional fail-closed DEMO refusal instead of a cross-project RBAC
+          // crash (asserted separately below); LIVE suites keep full IDOR enforcement.
+          for (const fnKey of ['bindIssueToHazard', 'queryGraphContext']) {
             await assert.rejects(
               () =>
                 resolverHandler(
@@ -816,6 +822,36 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
               /Forbidden/
             );
           }
+
+          // 5b) DEMO Test Human Gate from a non-MED project (e.g. SCRUM) and cross-project
+          // issue keys no longer crash with a cross-project RBAC error: the DEMO pass-through
+          // returns the intentional fail-closed DEMO refusal from workflowValidatorHandler.
+          const demoGateResult = await resolverHandler(
+            {
+              call: {
+                functionKey: 'simulateTransition',
+                payload: { issueKey: 'SCRUM-6' },
+              },
+              context: { extension: { type: 'jira:projectPage', project: { key: 'SCRUM' } } },
+            },
+            { principal: { accountId: 'jira-op' } }
+          );
+          assert.strictEqual(demoGateResult.result, false);
+          assert.strictEqual(demoGateResult.evaluatedIssueKey, 'SCRUM-6');
+          assert.match(demoGateResult.errorMessage, /disabled against DEMO data/);
+
+          const demoCrossResult = await resolverHandler(
+            {
+              call: {
+                functionKey: 'simulateTransition',
+                payload: { issueKey: 'OTHER-99' },
+              },
+              context: { extension: { type: 'jira:projectPage', project: { key: 'MED' } } },
+            },
+            { principal: { accountId: 'jira-op' } }
+          );
+          assert.strictEqual(demoCrossResult.result, false);
+          assert.match(demoCrossResult.errorMessage, /disabled against DEMO data/);
 
           // 6) queryGraphContext forwards callerMode:'USER' and returns null when issueKey omitted (no 'MED-42' fallback)
           const emptyGraph = await resolverHandler(
@@ -1668,6 +1704,56 @@ test.describe('SEC-01 & SEC-03: Resolver RBAC, Confused-Deputy, Part 11 & Webtri
     } finally {
       console.error = origConsoleErr;
       SeederService.getActiveComplianceSuite = origGet;
+    }
+  });
+
+  test.it('verify-release-gate rejects DEMO suites even when requireLiveMode is omitted or explicitly false', async () => {
+    const secret = process.env.MEDTRACE_MCP_SECRET;
+    const demoSuite = {
+      projectName: 'Demo Clinical',
+      datasetMode: 'DEMO',
+      initialized: true,
+      standards: ['IEC 62304'],
+      totalHazards: 1,
+      classCCount: 1,
+      classBCount: 0,
+      classACount: 0,
+      verifiedPercentage: 100,
+      releaseBlocked: false,
+      blockingReasons: [],
+      signatureDriftCount: 0,
+      lastAuditTimestamp: new Date().toISOString(),
+      traceLinks: [
+        {
+          ...buildMinimalTraceLink({
+            id: 'demo-1',
+            hazardKey: 'HAZ-101',
+            workKey: 'MED-1',
+            testStatus: 'PASSED',
+            evidenceUrl: 'https://ci.medtrace.internal/demo-1',
+          }),
+          complianceState: 'VERIFIED',
+          violations: [],
+        },
+      ],
+    };
+    const { version } = await SeederService.getSuiteWithVersion();
+    await SeederService.saveComplianceSuite(demoSuite, version);
+
+    for (const payload of [
+      { action: 'verify-release-gate' },
+      { action: 'verify-release-gate', requireLiveMode: false },
+    ]) {
+      const body = JSON.stringify(payload);
+      const resp = await mcpWebtriggerHandler({
+        method: 'POST',
+        headers: signWebtriggerHeaders(secret, body, `n-gate-demo-${crypto.randomUUID()}`),
+        body,
+      });
+      assert.strictEqual(resp.statusCode, 403);
+      const parsed = JSON.parse(resp.body);
+      assert.strictEqual(parsed.result, false);
+      assert.match(parsed.errorMessage, /disabled against DEMO data/);
     }
   });
 

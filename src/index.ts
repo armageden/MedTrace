@@ -649,7 +649,17 @@ defineTypedResolver('simulateTransition', async (req) => {
     ? undefined
     : (rawPayloadIssue || rawContextIssue).toUpperCase() || undefined;
 
-  const caller = await assertAuthorizedReader(req, issueKey ? { issueKey } : undefined);
+  // Authorize the caller's own project/extension context first. In DEMO suites the simulated
+  // issue may live outside the caller's real project (e.g. Test Human Gate from SCRUM), which
+  // would trip the cross-project IDOR check before the intentional fail-closed DEMO refusal;
+  // cross-project enforcement stays fully intact for LIVE suites.
+  const caller = await assertAuthorizedReader(req);
+  if (issueKey) {
+    const callerSuite = await SeederService.getActiveComplianceSuite({ projectKey: caller.projectKey });
+    if (callerSuite.datasetMode === 'LIVE') {
+      await assertAuthorizedReader(req, { issueKey });
+    }
+  }
 
   if (!issueKey) {
     let rawSuite = await SeederService.getActiveComplianceSuite({ projectKey: caller.projectKey });

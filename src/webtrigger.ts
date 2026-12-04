@@ -463,7 +463,10 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
           typeof body.issueKey === 'string' && body.issueKey.trim() !== ''
             ? body.issueKey.trim()
             : undefined;
-        const requireLiveMode = body.requireLiveMode === true;
+        // Fail closed by default: a caller must explicitly opt OUT of LIVE-mode enforcement
+        // (`requireLiveMode: false`) for non-production checks. An omitted flag must never
+        // authorize a clinical release decision.
+        const requireLiveMode = body.requireLiveMode !== false;
         let suite = await SeederService.getActiveComplianceSuite(
           issueKey ? { issueKeyFilter: issueKey } : undefined
         );
@@ -488,6 +491,20 @@ export async function mcpWebtriggerHandler(request: WebtriggerRequest): Promise<
               failClosedOnBudget: true,
             });
           }
+        }
+
+        // DEMO suites can never authorize a release, regardless of requireLiveMode. This mirrors
+        // the unconditional DEMO refusal in workflowValidatorHandler so the CI gate and the Jira
+        // human gate agree on the same fail-closed policy.
+        if (suite.datasetMode === 'DEMO') {
+          return jsonResponse(403, {
+            result: false,
+            releaseBlocked: true,
+            datasetMode: suite.datasetMode,
+            initialized: suite.initialized ?? false,
+            errorMessage:
+              'Safety Gate Blocked: release-gate evaluation is disabled against DEMO data; switch the compliance suite to LIVE before gating releases.',
+          });
         }
 
         if (

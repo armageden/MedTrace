@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { FullContext } from '@forge/bridge';
 import { enableForgeTheme, getForgeContext, invokeResolver } from './bridge';
+import { detectJiraProjectStyle, type JiraProjectStyle } from './projectStyle';
 import { getErrorMessage, getSafeHttpsUrl, isPlainRecord, linkMatchesIssueKey } from './utils';
 import {
   BlastRadiusReport,
@@ -179,6 +180,7 @@ function getNoticeVisualStyle(kind: UiNotice['kind']): {
 export const App: React.FC = () => {
   const [summary, setSummary] = useState<ComplianceSummary | null>(null);
   const [panelContext, setPanelContext] = useState<ForgePanelContext>(DEFAULT_PANEL_CONTEXT);
+  const [projectStyle, setProjectStyle] = useState<JiraProjectStyle | null>(null);
   const [notice, setNotice] = useState<UiNotice | null>(null);
   const [isInitialLoading, setIsInitialLoading] = useState<boolean>(true);
   const [activeView, setActiveView] = useState<'graph' | 'table'>('graph');
@@ -222,6 +224,13 @@ export const App: React.FC = () => {
   const handleToggleView = useCallback((view: 'graph' | 'table') => {
     userToggledViewRef.current = true;
     setActiveView(view);
+  }, []);
+
+  // Switching the inspected link clears a prior mutation error so the drawer banner cannot
+  // attach a stale failure to a different artifact. Non-mutation notices (load/sync) persist.
+  const handleSelectTraceLink = useCallback((linkId: string | null) => {
+    setSelectedLinkId(linkId);
+    setNotice((prev) => (prev && prev.source === 'mutation' ? null : prev));
   }, []);
 
   const fetchAndApplySuite = useCallback(
@@ -281,12 +290,17 @@ export const App: React.FC = () => {
         }
 
         if (summaryRef.current !== null) {
-          setNotice({
-            kind: 'warning',
-            source: 'load',
-            message:
-              'Live refresh returned an unexpected response; showing last verified compliance state.',
-            retryable: true,
+          setNotice((prev) => {
+            // A failed background focus refresh must not wipe an actionable mutation error;
+            // only load-sourced notices are replaced.
+            if (mode === 'focus' && prev && prev.source !== 'load') return prev;
+            return {
+              kind: 'warning',
+              source: 'load',
+              message:
+                'Live refresh returned an unexpected response; showing last verified compliance state.',
+              retryable: true,
+            };
           });
         } else {
           setNotice({
@@ -324,11 +338,15 @@ export const App: React.FC = () => {
           return;
         }
         if (summaryRef.current !== null) {
-          setNotice({
-            kind: 'warning',
-            source: 'load',
-            message: `Live refresh failed (${detail}); showing last verified compliance state.`,
-            retryable: true,
+          setNotice((prev) => {
+            // Failed focus refreshes preserve an existing actionable mutation error (mirrors poll).
+            if (mode === 'focus' && prev && prev.source !== 'load') return prev;
+            return {
+              kind: 'warning',
+              source: 'load',
+              message: `Live refresh failed (${detail}); showing last verified compliance state.`,
+              retryable: true,
+            };
           });
         } else {
           setNotice({
@@ -374,6 +392,19 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, []);
+
+  // Detect Team-managed (next-gen) Jira projects to warn that Forge workflow validators
+  // are restricted to Company-managed projects. Non-blocking and fail-safe (helper returns
+  // null on any detection failure, hiding the warning).
+  useEffect(() => {
+    let cancelled = false;
+    void detectJiraProjectStyle(panelContext.projectKey).then((style) => {
+      if (!cancelled) setProjectStyle(style);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [panelContext.projectKey]);
 
   // Auto-select matching trace link once when opened inside a specific Jira issue or Confluence page
   useEffect(() => {
@@ -997,6 +1028,16 @@ export const App: React.FC = () => {
   }
 
   const noticeStyle = notice ? getNoticeVisualStyle(notice.kind) : undefined;
+  // The fixed inspection drawer (z-index 1500) paints over the in-flow App notice banner.
+  // Mirror mutation/sync failures into the drawer so action errors stay visible, and suppress
+  // the duplicate in-flow banner while the drawer is showing it.
+  const drawerActionNotice =
+    Boolean(selectedLink) &&
+    notice &&
+    notice.source === 'mutation' &&
+    (notice.kind === 'error' || notice.kind === 'warning')
+      ? notice
+      : null;
 
   return (
     <div className={`mt-app ${panelContext.isCompactPanel ? 'mt-panel-compact' : ''}`}>
@@ -1030,7 +1071,7 @@ export const App: React.FC = () => {
         isBusy={isBusy}
       />
 
-      {notice && noticeStyle && (
+      {notice && noticeStyle && !drawerActionNotice && (
         <div
           className="no-print"
           role={notice.kind === 'error' ? 'alert' : 'status'}
@@ -1110,7 +1151,7 @@ export const App: React.FC = () => {
           <LineageGraph
             summary={summary}
             compact={panelContext.isCompactPanel}
-            onSelectTraceLink={setSelectedLinkId}
+            onSelectTraceLink={handleSelectTraceLink}
             onSyncLive={requestSyncLive}
             onSeedDemo={handleSeed}
             onCreateLiveProof={() => {
@@ -1119,11 +1160,12 @@ export const App: React.FC = () => {
             canCreateLiveProof={Boolean(panelContext.projectKey)}
             isBusy={isBusy}
             isConfluence={Boolean(panelContext.isConfluence)}
+            isTeamManagedProject={projectStyle === 'next-gen'}
           />
         ) : (
           <TraceMatrixTable
             summary={summary}
-            onSelectTraceLink={setSelectedLinkId}
+            onSelectTraceLink={handleSelectTraceLink}
             onSyncLive={requestSyncLive}
             onSeedDemo={handleSeed}
             onCreateLiveProof={() => {
@@ -1132,6 +1174,7 @@ export const App: React.FC = () => {
             canCreateLiveProof={Boolean(panelContext.projectKey)}
             isBusy={isBusy}
             isConfluence={Boolean(panelContext.isConfluence)}
+            isTeamManagedProject={projectStyle === 'next-gen'}
           />
         )}
       </main>
@@ -1149,6 +1192,8 @@ export const App: React.FC = () => {
         onCreateReverificationTask={handleCreateReverificationTask}
         isMutating={isMutating}
         isGlobalBusy={isSeeding || isSyncingLive || isCreatingLiveProof || isAnalyzingBlastRadius}
+        actionNotice={drawerActionNotice}
+        onDismissActionNotice={() => setNotice(null)}
       />
 
       <ConfirmSeedModal
@@ -1208,6 +1253,7 @@ export const App: React.FC = () => {
         onClose={() => setIsTransitionModalOpen(false)}
         result={transitionResult}
         summary={summary}
+        isTeamManagedProject={projectStyle === 'next-gen'}
       />
     </div>
   );

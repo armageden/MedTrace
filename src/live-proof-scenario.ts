@@ -334,20 +334,36 @@ export class LiveProofScenarioService {
       }
       remoteLinkCreated = true;
 
-      const syncResult = await LiveIngestionService.syncFromAtlassian(
+      // Fresh/small proof projects sync via an unfiltered project scan (ordered by updated DESC)
+      // so the clean bootstrap clears the sync-incomplete failsafe instead of falsely marking the
+      // project incomplete the way a custom-JQL subset scan does. Only fall back to a scoped JQL
+      // retry when the work issue is not yet indexed.
+      let syncResult = await LiveIngestionService.syncFromAtlassian(
         {
           // Omit spaceId: the remote link fetches the exact page, while scanning a large space can truncate the proof sync.
           projectKey,
-          jql: `key in ("${hazardIssueKey}", "${testIssueKey}", "${workIssueKey}")`,
           callerMode: 'USER',
         },
         actorAccountId
       );
 
       const warnings = [...syncResult.warnings];
-      const ingested = syncResult.summary.traceLinks.some(
+      let ingested = syncResult.summary.traceLinks.some(
         (link) => (link.work?.key || '').trim().toUpperCase() === workIssueKey
       );
+      if (!ingested) {
+        syncResult = await LiveIngestionService.syncFromAtlassian(
+          {
+            projectKey,
+            jql: `key in ("${hazardIssueKey}", "${testIssueKey}", "${workIssueKey}")`,
+            callerMode: 'USER',
+          },
+          actorAccountId
+        );
+        ingested = syncResult.summary.traceLinks.some(
+          (link) => (link.work?.key || '').trim().toUpperCase() === workIssueKey
+        );
+      }
       if (!ingested) {
         warnings.push(
           `Proof artifacts were created, but ${workIssueKey} was not ingested yet; run Sync Live Atlassian once if Jira indexing is still settling.`

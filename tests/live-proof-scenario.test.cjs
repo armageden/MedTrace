@@ -52,6 +52,7 @@ async function withLiveProofMocks(handlers, fn) {
     issueLinks: [],
     remoteLinks: [],
     syncOptions: null,
+    syncCalls: [],
     auditEntries: [],
   };
 
@@ -129,7 +130,9 @@ async function withLiveProofMocks(handlers, fn) {
   apiDefault.asUser = mockAsUser;
   forgeApi.asUser = mockAsUser;
   LiveIngestionService.syncFromAtlassian = async (options, actorAccountId) => {
-    calls.syncOptions = { ...options, actorAccountId };
+    const call = { ...options, actorAccountId };
+    calls.syncCalls.push(call);
+    calls.syncOptions = call;
     return {
       success: true,
       datasetMode: 'LIVE',
@@ -211,14 +214,53 @@ test('live proof scenario creates and links real artifacts, syncs exact keys, an
 
     assert.equal(calls.syncOptions.projectKey, 'MED');
     assert.equal(calls.syncOptions.spaceId, undefined);
-    assert.equal(calls.syncOptions.jql, 'key in ("MED-101", "MED-102", "MED-103")');
+    // Fresh proof bootstrap syncs via an unfiltered project scan first (no custom JQL), so the
+    // ingestion failsafe clears sync-incomplete instead of falsely marking the project incomplete.
+    assert.equal(calls.syncOptions.jql, undefined);
     assert.equal(calls.syncOptions.callerMode, 'USER');
     assert.equal(calls.syncOptions.actorAccountId, 'user-1');
+    assert.equal(calls.syncCalls.length, 1);
 
     assert.equal(calls.auditEntries.length, 1);
     assert.equal(calls.auditEntries[0].action, 'CREATE_LIVE_PROOF_SCENARIO');
     assert.equal(calls.auditEntries[0].targetKey, 'MED-103');
     assert.equal(calls.auditEntries[0].details.ingested, true);
+  });
+});
+
+test('live proof bootstrap retries a scoped JQL sync only when the work issue is not yet indexed', async () => {
+  await withLiveProofMocks({}, async (calls) => {
+    // First (unfiltered) scan does not surface the work issue yet; the scoped JQL retry does.
+    let callCount = 0;
+    const origSync = LiveIngestionService.syncFromAtlassian;
+    LiveIngestionService.syncFromAtlassian = async (options, actorAccountId) => {
+      const call = { ...options, actorAccountId };
+      calls.syncCalls.push(call);
+      calls.syncOptions = call;
+      callCount += 1;
+      return {
+        success: true,
+        datasetMode: 'LIVE',
+        warnings: [],
+        summary:
+          callCount === 1
+            ? { datasetMode: 'LIVE', traceLinks: [] }
+            : makeSummaryForWork('MED-103'),
+      };
+    };
+    try {
+      const result = await LiveProofScenarioService.createScenario({
+        projectKey: 'med',
+        actorAccountId: 'user-1',
+      });
+      assert.equal(result.success, true);
+      assert.equal(callCount, 2);
+      assert.equal(calls.syncCalls[0].jql, undefined);
+      assert.equal(calls.syncCalls[1].jql, 'key in ("MED-101", "MED-102", "MED-103")');
+      assert.equal(calls.auditEntries[0].details.ingested, true);
+    } finally {
+      LiveIngestionService.syncFromAtlassian = origSync;
+    }
   });
 });
 

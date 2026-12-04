@@ -505,6 +505,53 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
     }
   });
 
+  it('preserves an active mutation error when a background focus refresh fails or returns malformed data', async () => {
+    const suite = makeSuite();
+    let nowMs = 10_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    let suiteCalls = 0;
+
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') {
+        suiteCalls += 1;
+        return suiteCalls === 1 ? suite : (null as unknown as ComplianceSummary);
+      }
+      if (key === 'queryGraphContext') return null;
+      if (key === 'bindIssueToHazard') {
+        return { success: false, error: 'Forbidden: Jira issue belongs to another project' };
+      }
+      throw new Error(`Unexpected resolver ${key}`);
+    });
+
+    try {
+      cleanup();
+      render(<App />);
+      await screen.findByText('PumpGuard Live');
+
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('button', { name: /matrix/i }));
+      await user.click(screen.getByRole('button', { name: 'Inspect HAZ-101 lineage' }));
+      await user.click(screen.getByRole('button', { name: /Bind/i }));
+
+      const mutAlert = await screen.findByRole('alert');
+      expect(mutAlert).toHaveTextContent(/Forbidden: Jira issue belongs to another project/i);
+
+      // Focus refresh fails (malformed/null payload) — the actionable mutation error must survive.
+      nowMs += 2000;
+      await act(async () => {
+        fireEvent(window, new Event('focus'));
+      });
+      await waitFor(() => expect(suiteCalls).toBe(2));
+
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /Forbidden: Jira issue belongs to another project/i
+      );
+      expect(screen.queryByText(/unexpected response/i)).not.toBeInTheDocument();
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
   it('prevents synchronous double-submit, disables cross-buttons while busy, and surfaces signOffPart11 null/false errors without clearing attestation', async () => {
     const suite = makeSuite();
     const deferredSync = createDeferred<Awaited<ReturnType<typeof bridgeModule.invokeResolver<'syncLiveSuite'>>>>();
@@ -1627,5 +1674,48 @@ describe('FE-01..FE-04 & FE-07: App races, bridge errors, confirm seed, and tran
       expect(mockedInvokeResolver).toHaveBeenCalledWith('syncLiveSuite', { projectKey: 'MED' });
     });
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('surfaces a failing drawer mutation as a visible inline role=alert above the drawer', async () => {
+    const user = userEvent.setup();
+    const brokenLink = makeTraceLink({
+      id: 'link-mutation-fail',
+      hazardKey: 'HAZ-9',
+      workKey: 'MED-9',
+      complianceState: 'SIGNATURE_DRIFT',
+      testStatus: 'UNTESTED',
+      sigValid: false,
+    });
+    brokenLink.violations = ['Cryptographic Signature Drift: SRS modified'];
+    const suite = makeSuite({
+      datasetMode: 'LIVE',
+      totalHazards: 1,
+      classCCount: 1,
+      verifiedPercentage: 0,
+      releaseBlocked: true,
+      blockingReasons: ['Cryptographic Signature Drift: SRS modified'],
+      traceLinks: [brokenLink],
+    });
+    mockedInvokeResolver.mockImplementation(async (key) => {
+      if (key === 'getComplianceSuite') return suite;
+      if (key === 'queryGraphContext') return null;
+      if (key === 'createReverificationTask') throw new Error('jira link permission denied');
+      return null;
+    });
+
+    cleanup();
+    render(<App />);
+    await screen.findByText('PumpGuard Live');
+    await user.click(screen.getByRole('button', { name: /matrix/i }));
+    await user.click(await screen.findByRole('button', { name: /Inspect HAZ-9 lineage/i }));
+
+    const drawer = await screen.findByRole('dialog');
+    await user.click(
+      await within(drawer).findByRole('button', { name: /Create Re-Verification Jira Task/i })
+    );
+
+    const banner = await within(drawer).findByTestId('drawer-action-notice');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent(/Failed to create re-verification Jira task.*jira link permission denied/i);
   });
 });

@@ -2782,6 +2782,106 @@ test.describe('Task 1C-Ingestion: Confluence Revert Non-Resurrection & 3-Attempt
     });
   });
 
+  test.it('fresh unfiltered project scan clears syncIncomplete so proof releaseBlocked reflects missing evidence, not truncated sync', async () => {
+    const kvsMock = createFullMockForgeKvs();
+    const specBody = '<p>SRS 82001 Verification Spec</p>';
+    const mockClient = () => ({
+      requestJira: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/rest/api/3/search/jql')) {
+          return makeJsonResponse(200, {
+            issues: [
+              {
+                id: '9101',
+                key: 'FRESH-1',
+                self: 'https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555/rest/api/3/issue/9101',
+                fields: {
+                  summary: 'Fresh Proof Work Item',
+                  status: { name: 'To Do', statusCategory: { key: 'new', name: 'To Do' } },
+                  labels: ['class-c'],
+                  issuetype: { name: 'Task' },
+                  project: { key: 'FRESH', name: 'Fresh Proof' },
+                  issuelinks: [],
+                },
+              },
+            ],
+          });
+        }
+        if (r.includes('/rest/api/3/issue/FRESH-1?')) {
+          return makeJsonResponse(200, {
+            id: '9101',
+            key: 'FRESH-1',
+            fields: {
+              summary: 'Fresh Proof Work Item',
+              status: { name: 'To Do' },
+              labels: ['class-c'],
+              issuetype: { name: 'Task' },
+              issuelinks: [],
+            },
+          });
+        }
+        if (r.includes('/remotelink')) {
+          return makeJsonResponse(200, [
+            {
+              application: { type: 'com.atlassian.confluence' },
+              globalId: 'pageId=82001',
+              object: { title: 'SRS-82001', url: 'https://example.atlassian.net/wiki/pages/82001' },
+            },
+          ]);
+        }
+        return makeJsonResponse(404, {});
+      },
+      requestConfluence: async (routeObj) => {
+        const r = String(routeObj?.value_ || routeObj?.value || routeObj);
+        if (r.includes('/wiki/api/v2/pages/82001')) {
+          return makeJsonResponse(200, {
+            id: '82001',
+            title: 'SRS-82001',
+            version: { number: 1, createdAt: '2026-11-24T00:00:00Z' },
+            body: { storage: { value: specBody } },
+          });
+        }
+        return makeJsonResponse(200, { results: [] });
+      },
+    });
+
+    await withForgeMocks({ kvsMock, asAppImpl: mockClient }, async () => {
+      // Pre-seed a suite carrying a stale sync-incomplete failsafe for FRESH (e.g. a prior
+      // truncated run), as would happen before the proof bootstrap retry.
+      const staleLink = ComplianceEngine.evaluateTraceLink(
+        { id: 'haz-stale', key: 'HAZ-STALE-1', title: 'Stale Hazard', riskClass: 'CLASS_A', mitigationRequirementId: 'stale-spec', status: 'MITIGATED' },
+        { id: 'stale-spec', title: 'SRS-STALE', version: 1, sha256Hash: sha256Hex('stale'), lastSignedHash: '', isSignatureInvalidated: false, contentSnippet: 'stale', lastUpdated: '2026-11-24T00:00:00Z' },
+        { id: 'w-stale', key: 'MED-STALE-1', title: 'Stale task', status: 'Done', assignee: 'QA' },
+        { id: 't-stale', testKey: 'TEST-STALE', title: 'Test', testType: 'Unit Test', status: 'PASSED' },
+        { id: 'sig-stale', signedBy: 'QA', signedByAccountId: 'acc', signedAt: '2026-11-24T00:00:00Z', role: 'QA', meaning: 'OK', artifactSha256: sha256Hex('stale'), isValid: true }
+      );
+      const staleSuite = ComplianceEngine.generateComplianceReport([staleLink], 'LIVE', 'Stale', {
+        initialized: true,
+        syncIncomplete: true,
+        incompleteProjectKeys: ['FRESH'],
+      });
+      await SeederService.saveComplianceSuite(staleSuite);
+
+      // Fresh proof bootstrap: unfiltered project scan (NO custom JQL, exactly what
+      // createLiveProofScenario now sends first).
+      const syncRes = await LiveIngestionService.syncFromAtlassian({ projectKey: 'FRESH', callerMode: 'APP' }, 'acc-fresh');
+      assert.ok(!syncRes.summary.syncIncomplete, 'Unfiltered project scan must clear the sync-incomplete failsafe');
+      assert.ok(
+        !Array.isArray(syncRes.summary.incompleteProjectKeys) || !syncRes.summary.incompleteProjectKeys.includes('FRESH'),
+        'FRESH must be removed from incompleteProjectKeys after an exhaustive project scan'
+      );
+      assert.strictEqual(
+        syncRes.summary.releaseBlocked,
+        true,
+        'Release must stay blocked because the proof link has no evidence/attestation yet — not because of truncated sync'
+      );
+      assert.ok(
+        syncRes.summary.blockingReasons.some((reason) => !/sync|truncat/i.test(reason)),
+        'Blocking reasons must be evidence-related, not sync-truncation related'
+      );
+    });
+  });
+
   test.it('reconcileConfluenceSpecs reconciles >20 unique Confluence pages, falls back to asApp on HTTP 403, and uses <=11000ms LIVE_SYNC_BUDGET_MS', async () => {
     const { LIVE_SYNC_BUDGET_MS } = require('../dist/ingestion.js');
     assert.ok(LIVE_SYNC_BUDGET_MS <= 11_000, `Expected LIVE_SYNC_BUDGET_MS <= 11000, got ${LIVE_SYNC_BUDGET_MS}`);

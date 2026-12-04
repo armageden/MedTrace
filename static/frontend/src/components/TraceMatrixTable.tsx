@@ -13,6 +13,7 @@ interface TraceMatrixTableProps {
   canCreateLiveProof?: boolean;
   isBusy?: boolean;
   isConfluence?: boolean;
+  isTeamManagedProject?: boolean;
 }
 
 export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
@@ -24,6 +25,7 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
   canCreateLiveProof,
   isBusy = false,
   isConfluence = false,
+  isTeamManagedProject = false,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [onlyOpenGaps, setOnlyOpenGaps] = useState(false);
@@ -157,6 +159,7 @@ export const TraceMatrixTable: React.FC<TraceMatrixTableProps> = ({
                       canCreateLiveProof={canCreateLiveProof}
                       isBusy={isBusy}
                       isConfluence={isConfluence}
+                      isTeamManagedProject={isTeamManagedProject}
                     />
                   ) : showNoOpenGaps ? (
                     <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>

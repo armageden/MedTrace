@@ -248,7 +248,7 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
                     border: '1px solid var(--mt-warning-border)',
                     color: 'var(--mt-warning-text)',
                     fontWeight: 800,
-                    fontSize: 9,
+                    fontSize: 11,
                     letterSpacing: '0.4px',
                   }}
                   title="No compliance trace links are initialized yet. Run Sync Live Atlassian or Seed Demo Suite."
@@ -265,7 +265,7 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
                       border: '1px solid var(--mt-success-border)',
                       color: 'var(--mt-success-text)',
                       fontWeight: 800,
-                      fontSize: 9,
+                      fontSize: 11,
                       letterSpacing: '0.4px',
                     }}
                   >
@@ -280,7 +280,7 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
                         border: '1px solid var(--mt-warning-border)',
                         color: 'var(--mt-warning-text)',
                         fontWeight: 800,
-                        fontSize: 9,
+                        fontSize: 11,
                         letterSpacing: '0.4px',
                       }}
                       title="Live sync was truncated before completing. Global release gate remains blocked until Resume Sync finishes."
@@ -298,7 +298,7 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
                     border: '1px solid var(--mt-warning-border)',
                     color: 'var(--mt-warning-text)',
                     fontWeight: 800,
-                    fontSize: 9,
+                    fontSize: 11,
                     letterSpacing: '0.4px',
                   }}
                   title="All records are modeled demo data seeded by the app. Use Sync Live Atlassian to ingest real tenant artifacts."
@@ -600,8 +600,9 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
               style={{
                 fontSize: 22,
                 fontWeight: 800,
-                color:
-                  !isUninitialized && summary.verifiedPercentage === 100
+                color: isUninitialized
+                  ? 'var(--mt-text-muted)'
+                  : summary.verifiedPercentage === 100
                     ? 'var(--mt-success-text)'
                     : 'var(--mt-danger-text)',
               }}
@@ -639,7 +640,13 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
         <div
           style={{
             ...cardStyle,
-            borderLeft: `4px solid ${gateBlocked ? 'var(--mt-danger-bold)' : 'var(--mt-success-bold)'}`,
+            borderLeft: `4px solid ${
+              isUninitialized
+                ? 'var(--mt-warning-bold)'
+                : gateBlocked
+                  ? 'var(--mt-danger-bold)'
+                  : 'var(--mt-success-bold)'
+            }`,
           }}
         >
           <div style={cardLabel}>
@@ -648,8 +655,8 @@ export const AuditHeader: React.FC<AuditHeaderProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
             {isUninitialized ? (
               <>
-                <ShieldAlert size={18} color="var(--mt-danger-text)" />
-                <span style={{ fontSize: 13, fontWeight: 800, color: 'var(--mt-danger-text)' }}>
+                <ShieldAlert size={18} color="var(--mt-warning-text)" />
+                <span style={{ fontSize: 13, fontWeight: 800, color: 'var(--mt-warning-text)' }}>
                   UNINITIALIZED (NO DATA)
                 </span>
               </>

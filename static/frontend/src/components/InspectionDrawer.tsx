@@ -20,6 +20,7 @@ import {
   IssueGraphContextResult,
   PART11_ATTESTATION_PHRASE,
   TraceLink,
+  UiNotice,
   VerificationTest,
 } from '../types';
 import {
@@ -74,6 +75,14 @@ export interface InspectionDrawerProps {
   }) => Promise<boolean> | Promise<void> | void;
   isMutating: boolean;
   isGlobalBusy?: boolean;
+  /**
+   * Latest mutation/sync error to surface inline. The global App notice banner renders in normal
+   * document flow behind this fixed drawer, so action failures would otherwise be invisible while
+   * the drawer is open.
+   */
+  actionNotice?: UiNotice | null;
+  /** Clears the surfaced action notice (dismiss button inside the drawer banner). */
+  onDismissActionNotice?: () => void;
 }
 
 const DEFAULT_SIGN_MEANING = 'Approval of IEC 62304 safety specification and risk mitigation';
@@ -91,6 +100,8 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
   onCreateReverificationTask,
   isMutating,
   isGlobalBusy = false,
+  actionNotice = null,
+  onDismissActionNotice,
 }) => {
   const drawerRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -401,6 +412,53 @@ export const InspectionDrawer: React.FC<InspectionDrawerProps> = ({
 
         {/* Body */}
         <div style={{ flex: 1, overflowY: 'auto', padding: 20 }}>
+          {/* Inline action-error banner: the App-level notice sits behind this fixed drawer, so
+              mutation failures must be surfaced here to stay visible. Success clears it upstream. */}
+          {actionNotice && (actionNotice.kind === 'error' || actionNotice.kind === 'warning') && (
+            <div
+              role="alert"
+              data-testid="drawer-action-notice"
+              style={{
+                marginBottom: 16,
+                padding: '10px 12px',
+                borderRadius: 6,
+                background:
+                  actionNotice.kind === 'error'
+                    ? 'var(--mt-danger-bg)'
+                    : 'var(--mt-warning-bg)',
+                border: `1px solid ${
+                  actionNotice.kind === 'error'
+                    ? 'var(--mt-danger-border)'
+                    : 'var(--mt-warning-border)'
+                }`,
+                color:
+                  actionNotice.kind === 'error'
+                    ? 'var(--mt-danger-text)'
+                    : 'var(--mt-warning-text)',
+                fontSize: 12,
+                fontWeight: 600,
+                lineHeight: '18px',
+                display: 'flex',
+                alignItems: 'flex-start',
+                justifyContent: 'space-between',
+                gap: 10,
+              }}
+            >
+              <span>{actionNotice.message}</span>
+              {onDismissActionNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissActionNotice}
+                  aria-label="Dismiss notification"
+                  className="mt-icon-btn"
+                  style={{ flexShrink: 0, color: 'inherit' }}
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Blast Radius Dossier Card */}
           {blastRadius && blastRadius.affectedHazardKeys.includes(link.hazard.key) && (
             <BlastRadiusCard blastRadius={blastRadius} />

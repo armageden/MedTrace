@@ -548,4 +548,54 @@ describe('FE-05: InspectionDrawer form persistence, error surfacing, and attesta
       expect(mockedInvokeResolver).toHaveBeenCalledWith('queryGraphContext', { issueKey: 'MED-42' });
     });
   });
+
+  it('renders a failed mutation as a visible inline role=alert above the drawer body', () => {
+    render(
+      <InspectionDrawer
+        link={makeLink()}
+        datasetMode="LIVE"
+        panelContext={LIVE_PANEL_CONTEXT}
+        blastRadius={null}
+        onClose={() => {}}
+        onBindIssue={async () => true}
+        onRecordTestResult={async () => false}
+        onSignOffPart11={async () => true}
+        onRemediateDemo={async () => true}
+        isMutating={false}
+        actionNotice={{
+          kind: 'error',
+          source: 'mutation',
+          message: 'Failed to record test result (Jira permission denied).',
+        }}
+      />
+    );
+
+    const banner = screen.getByTestId('drawer-action-notice');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent(/Failed to record test result.*permission denied/i);
+  });
+
+  it('does not render an action banner for a clean success notice', () => {
+    render(
+      <InspectionDrawer
+        link={makeLink()}
+        datasetMode="LIVE"
+        panelContext={LIVE_PANEL_CONTEXT}
+        blastRadius={null}
+        onClose={() => {}}
+        onBindIssue={async () => true}
+        onRecordTestResult={async () => true}
+        onSignOffPart11={async () => true}
+        onRemediateDemo={async () => true}
+        isMutating={false}
+        actionNotice={{
+          kind: 'success',
+          source: 'mutation',
+          message: 'Recorded test result.',
+        }}
+      />
+    );
+
+    expect(screen.queryByTestId('drawer-action-notice')).not.toBeInTheDocument();
+  });
 });

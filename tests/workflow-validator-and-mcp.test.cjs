@@ -713,8 +713,12 @@ test.describe('Workflow Validator Handler - Typed Release Gate & Fail-Closed Beh
 
           const ts = Date.now().toString();
           const nonce = `wf-parity-${crypto.randomUUID()}`;
+          // requireLiveMode:false keeps this a pure engine/validator parity check; the
+          // fail-closed LIVE-mode guard is covered separately in index-rbac-webtrigger tests.
           const body = JSON.stringify(
-            rawKey !== undefined ? { action: 'verify-release-gate', issueKey: rawKey } : { action: 'verify-release-gate' }
+            rawKey !== undefined
+              ? { action: 'verify-release-gate', issueKey: rawKey, requireLiveMode: false }
+              : { action: 'verify-release-gate', requireLiveMode: false }
           );
           const sig = crypto.createHmac('sha256', secret).update(`${ts}.${nonce}.${body}`).digest('hex');
           const webResp = await mcpWebtriggerHandler({
