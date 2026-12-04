@@ -6,7 +6,7 @@
 **MedTrace**
 
 ## Elevator Pitch
-**A clinical requirement changes in Confluence from `5.0` to `5.5 mL/hr` — MedTrace automatically revokes every stale sign-off across Confluence and Jira, and the Jira release gate blocks the unsafe release until the affected work is re-verified.** Everything happens natively inside Atlassian, with no spreadsheets and no external tools.
+One Confluence edit revokes stale clinical sign-offs and blocks unsafe Jira releases — native IEC 62304 traceability, hash-chained audit, and Atlassian MCP.
 
 ## Category / Track
 * **Primary Category:** Apps for Specialized Industries
@@ -28,6 +28,16 @@ In regulated medical-device software engineering (IEC 62304, ISO 14971, FDA 21 C
 * **Atlassian Forge backend (TypeScript, Node.js 22 runtime):** compliance rules and blast-radius traversal ([src/compliance-engine.ts](https://github.com/armageden/MedTrace/blob/main/src/compliance-engine.ts)), Confluence change triggers ([src/triggers.ts](https://github.com/armageden/MedTrace/blob/main/src/triggers.ts)), live paginated Jira/Confluence sync ([src/ingestion.ts](https://github.com/armageden/MedTrace/blob/main/src/ingestion.ts)), tenant-scoped Forge storage with optimistic concurrency control ([src/seeder-storage.ts](https://github.com/armageden/MedTrace/blob/main/src/seeder-storage.ts)), and a hash-chained audit ledger ([src/audit-log.ts](https://github.com/armageden/MedTrace/blob/main/src/audit-log.ts)).
 * **React 18 + Vite custom UI** ([static/frontend](https://github.com/armageden/MedTrace/tree/main/static/frontend)): an interactive trace graph (`@xyflow/react`) with guided live onboarding, a one-click **Create Live Proof Chain** bootstrap that creates real Jira/Confluence artifacts, and non-blocking background sync.
 * **Security and MCP surface:** per-user RBAC with permission-filtered results ([src/rbac.ts](https://github.com/armageden/MedTrace/blob/main/src/rbac.ts)), the `rovo:mcp` module and **Ask Rovo** action surface ([src/mcp-server.ts](https://github.com/armageden/MedTrace/blob/main/src/mcp-server.ts)) behind Atlassian OAuth 2.1, and an HMAC-signed webtrigger for CI release-gate checks ([src/webtrigger.ts](https://github.com/armageden/MedTrace/blob/main/src/webtrigger.ts)). The manifest declares no external backend-fetch permissions, so outbound fetches are disabled (`npm run lint:manifest` and approved `forge lint` pass) while authenticated MCP/CI webtrigger callers receive only the compliance results they request.
+
+## Challenges we ran into
+* **Dual-product Forge storage partitioning:** Forge isolates `@forge/kvs` partitions per installed product (`Jira` vs `Confluence`), so a Confluence page edit trigger needed cross-partition reconciliation and explicit fail-closed `initialized: false` handling instead of silently passing stale or empty Jira state.
+* **Platform workflow-validator boundaries:** Atlassian restricts `jira:workflowValidator` modules to Company-managed Jira projects; in Team-managed (`next-gen`) projects, we had to detect project style explicitly, surface an honest inline notice, and keep `Test Human Gate` and the signed CI release gate working.
+* **Hosted MCP auth and dual-product toggles:** External MCP clients (`rovo:mcp`) require RFC 9728 OAuth 2.1 domain allowlisting and both Jira and Confluence app toggles enabled on dual-product sites — disabling Confluence silently blocked external MCP tool fetching until we diagnosed and documented the requirement.
+* **Fail-closed sync beyond page 1:** Partial JQL/Confluence pagination failures originally risked leaving incomplete suites appearing verified; we moved incomplete-sync rejection ahead of issue-scoped gate checks and added explicit resume-sync state.
+
+## What we learned
+* **Fail-closed defaults beat silent fallbacks in regulated workflows:** Refusing releases on uninitialized stores, incomplete syncs, or `DEMO` suites prevents false greens far better than auto-seeding mock records on first load.
+* **Keep remediation human/permission-scoped:** Exposing read → verify → re-verify over `rovo:mcp` and **Ask Rovo** under the caller's own Atlassian OAuth 2.1 permissions preserves auditability — every re-verification task records who triggered it and the exact SHA-256 drift hash.
 
 ## Why you can trust the numbers
 * Production installs are live on **3 Atlassian sites** (6 installations total across Jira + Confluence).
