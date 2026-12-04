@@ -643,6 +643,16 @@ export class ComplianceEngine {
       };
     }
 
+    // A truncated/incomplete sync must fail closed for every gate path (global and issue-scoped):
+    // an issue whose link was not reached by the truncated scan cannot be safely authorized.
+    if (suite.syncIncomplete === true) {
+      return {
+        result: false,
+        errorMessage:
+          '❌ [MedTrace Safety Gate] Live Atlassian synchronization is incomplete (truncated).\n• Run Resume Sync to finish syncing all safety artifacts before releasing.',
+      };
+    }
+
     if (cleanIssueKey) {
       const matchedLinks = suite.traceLinks.filter((l) => this.linkMatchesIssueKey(l, cleanIssueKey));
 
@@ -736,14 +746,6 @@ export class ComplianceEngine {
     }
 
     // Global release gate (no issueKey specified)
-    if (suite.syncIncomplete === true) {
-      return {
-        result: false,
-        errorMessage:
-          '❌ [MedTrace Safety Gate] Live Atlassian synchronization is incomplete (truncated).\n• Run Resume Sync to finish syncing all safety artifacts before releasing.',
-      };
-    }
-
     if (suite.releaseBlocked) {
       const topViolation = suite.blockingReasons[0] || 'Unresolved safety-critical compliance gaps.';
       return {

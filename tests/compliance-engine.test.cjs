@@ -493,7 +493,7 @@ test.describe('Webtrigger Cryptographic Security - HMAC-SHA256 & Replay Protecti
   test.it('CI release gate honors issueKey scoping (clean issue passes even while the suite has other gaps)', async () => {
     const originalGet = SeederService.getActiveComplianceSuite;
     SeederService.getActiveComplianceSuite = async () => ({
-      projectName: 'CI Gate Suite', standards: [], totalHazards: 2, classCCount: 1, classBCount: 0, classACount: 0,
+      projectName: 'CI Gate Suite', datasetMode: 'LIVE', standards: [], totalHazards: 2, classCCount: 1, classBCount: 0, classACount: 0,
       verifiedPercentage: 50, releaseBlocked: true,
       blockingReasons: ['IEC 62304 Critical Gap: HAZ-101 unverified'],
       signatureDriftCount: 0, lastAuditTimestamp: new Date().toISOString(),
@@ -529,6 +529,43 @@ test.describe('Webtrigger Cryptographic Security - HMAC-SHA256 & Replay Protecti
     } finally {
       SeederService.getActiveComplianceSuite = originalGet;
     }
+  });
+
+  test.it('issue-scoped release gate fails closed when the live sync is incomplete', () => {
+    const truncatedSuite = {
+      projectName: 'Truncated Suite',
+      datasetMode: 'LIVE',
+      initialized: true,
+      standards: [],
+      totalHazards: 2,
+      classCCount: 1,
+      classBCount: 0,
+      classACount: 1,
+      verifiedPercentage: 50,
+      releaseBlocked: false,
+      blockingReasons: [],
+      signatureDriftCount: 0,
+      syncIncomplete: true,
+      lastAuditTimestamp: new Date().toISOString(),
+      traceLinks: [
+        {
+          id: 'link-truncated-verified',
+          hazard: { key: 'HAZ-201' },
+          work: { key: 'MED-43' },
+          complianceState: 'VERIFIED',
+          violations: [],
+        },
+      ],
+    };
+
+    const issueOutcome = ComplianceEngine.evaluateIssueReleaseGate('MED-43', truncatedSuite);
+    assert.strictEqual(issueOutcome.result, false);
+    assert.match(issueOutcome.errorMessage, /synchronization is incomplete/i);
+
+    // A genuinely unrelated issue key must also fail closed while the sync is truncated.
+    const unmatchedOutcome = ComplianceEngine.evaluateIssueReleaseGate('OTHER-1', truncatedSuite);
+    assert.strictEqual(unmatchedOutcome.result, false);
+    assert.match(unmatchedOutcome.errorMessage, /synchronization is incomplete/i);
   });
 });
 

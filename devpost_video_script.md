@@ -46,19 +46,18 @@ platform; public YouTube link.
 ## Part 2 — Rehearsal checklist (SMK on farhantanvir277 + Ask Rovo on MEDTRACE)
 
 1. **Confirm live `SMK` proof chain (`farhantanvir277.atlassian.net`):** `SMK-1` (Hazard `CLASS C`), `SMK-2` (Test), `SMK-3` (Work), `SMK-4` (`medtrace-reverification`), and Confluence SRS `4620289` (`v2`, `5.5 mL/hr`).
-2. **Confirm Jira workflow validator binding:** `MedTrace IEC 62304 Safety Gate` (`medtrace-safety-validator`) bound on `Mark as done` in `SMK`.
+2. **Confirm Jira workflow validator binding:** `MedTrace IEC 62304 Safety Gate` (`medtrace-safety-validator`) bound on `Mark as done` in `SMK` — requires a **Company-managed** Jira project (Atlassian restricts Forge validators to Company-managed; the issue panel is at **View app actions -> MedTrace Regulatory & Safety**).
 3. **Ask Rovo (`MedTrace Auditor` on `one-atlas-feur.atlassian.net`):** Query `MEDTRACE-4` (passes) and `MEDTRACE-1` (flagged).
 4. **Hosted MCP (`rovo:mcp`):** `claude mcp` connected to `https://mcp.atlassian.com/forge/5e49c10e-696f-4984-9d00-4a47d0a5dd99` over OAuth 2.1 (`verify-iec-compliance-action`, `get-hazard-lineage-action`).
 5. **Recording prep:** 1080p, zoom 125%, cut dead time, keep under 5:00.
 
 ---
 
-## Part 3 — Submission checklist (final 48 hours)
+## Part 3 — Submission checklist (remaining pre-submission blockers)
 
-- [ ] Commit, push, and tag the exact submission commit, then deploy HEAD (`npm run build:all && forge deploy -e production` + `forge install --upgrade` on Jira and Confluence so `write:jira-work`, `write:page:confluence`, `medtrace-jira-issue-updated`, `createLiveProofScenario`, and `create-reverification-task-action` apply, then refresh the shareable install URL in `devpost_submission_draft.md`), initialize `Sync Live Atlassian` (and `Resume Sync` if truncated) on the active production partition, and verify `production` logs are free of old errors. For the fastest native-artifact rehearsal path, use **Create Live Proof Chain** and [docs/00-how-to/04-live-judge-proof.md](docs/00-how-to/04-live-judge-proof.md) instead of manually assembling all five artifact relationships.
-- [ ] Verify `verify-iec-compliance-action` and `create-reverification-task-action` over `https://mcp.atlassian.com/forge/5e49c10e-696f-4984-9d00-4a47d0a5dd99` after production sync so they operate on initialized live `MEDTRACE` records.
-- [ ] Capture actual current application screenshots (replacing generic AI/crypto artwork thumbnails) and obtain genuine domain feedback from at least one medical-device QA, regulatory, or systems engineer.
-- [ ] Record the functioning app, publish it on YouTube, and add the public URL to `devpost_submission_draft.md` (currently a blocker, no URL present).
-- [ ] Confirm separate judge-facing Jira and Confluence install links on a fresh site.
-- [ ] Provide least-privilege demo accounts; never submit a production webtrigger secret.
-- [ ] Re-run `npm run test:all && npm run docs:check && npm run lint:manifest && forge lint --approve MAJOR_VERSION_RULE` from a clean checkout after reviewing the intentional `write:page:confluence` major-version consent change, and verify all checks pass.
+- [x] Deployed `v8.5.0` (`forge deploy -e production` across all 6 Jira/Confluence installations on `one-atlas-feur.atlassian.net`, `farhantanvir277.atlassian.net`, and `farhantanvir7771.atlassian.net`) and verified `npm run typecheck && npm run build:all && npm run test:all && npm run lint:manifest && npm run docs:check -- --strict-listing && forge lint --approve MAJOR_VERSION_RULE` (**347/347 tests: 263 backend + 84 frontend**).
+- [x] Verified fresh third-site installation via the public Devpost Share link on `farhantanvir7771.atlassian.net` (`CMG2` Company-managed live blocking + `SCRUM` Team-managed notice & DEMO simulation).
+- [x] Captured clean `1920x1080` `LIVE` demo footage (`CTRL` live proof + drift + Jira block + `MEDTRACE-1` **Ask Rovo** + **Hosted Atlassian MCP** `rovo:mcp` read/write + `MEDTRACE-7` + hash-chained Audit Log + Export Dossier) and muxed cleaned narration into local `video-shots/medtrace-demo-final.mp4` (`109.20s`).
+- [ ] Review `video-shots/medtrace-demo-final.mp4`, upload **Public** on YouTube, and replace `[PASTE PUBLIC YOUTUBE URL HERE — ...]` in `devpost_submission_draft.md`.
+- [ ] Obtain genuine domain feedback from 2–3 real medical-device QA, regulatory, or systems engineers (zero fabricated quotes/metrics).
+- [ ] Commit, push to GitHub main, and tag the exact submission commit so GitHub `HEAD` matches deployed `v8.5.0` (never commit production secrets like `MEDTRACE_MCP_SECRET` / `MEDTRACE_PART11_SECRET`).

@@ -3,15 +3,17 @@ import { X, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { ComplianceSummary, TransitionResult } from '../types';
 import { linkMatchesIssueKey } from '../utils';
 import { useDialogA11y } from '../hooks/useDialogA11y';
+import { NEXT_GEN_VALIDATOR_NOTICE } from '../projectStyle';
 
 export interface TransitionModalProps {
   isOpen: boolean;
   onClose: () => void;
   result: TransitionResult | null;
   summary: ComplianceSummary;
+  isTeamManagedProject?: boolean;
 }
 
-export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClose, result, summary }) => {
+export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClose, result, summary, isTeamManagedProject = false }) => {
   const titleId = useId();
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -38,6 +40,9 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
     : [];
   const isLinkedIssue = matchedLinks.length > 0;
   const blockingReasons = summary.blockingReasons || [];
+  // DEMO suites can never authorize a real release (the backend refuses them), so the modal
+  // must never present a DEMO result as a live safety-gate lockout.
+  const isDemo = summary.datasetMode === 'DEMO';
 
   return (
     <div
@@ -118,7 +123,11 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
                   textTransform: 'uppercase',
                 }}
               >
-                COMPLIANCE RELEASE GATE — {evaluatedKey ? `ISSUE ${evaluatedKey}` : 'GLOBAL RELEASE GATE'}
+                {isDemo
+                  ? 'SIMULATED GATE (DEMO MODE)'
+                  : `COMPLIANCE RELEASE GATE — ${
+                      evaluatedKey ? `ISSUE ${evaluatedKey}` : 'GLOBAL RELEASE GATE'
+                    }`}
               </div>
               <div
                 id={titleId}
@@ -132,8 +141,12 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
                 {hasEvalError
                   ? 'Gate Evaluation Failed'
                   : isBlocked
-                  ? 'Transition to "Done" Blocked'
-                  : 'Transition to "Done" Authorized'}
+                  ? isDemo
+                    ? 'Simulated Gate (DEMO): Transition Preview Blocked'
+                    : 'Transition to "Done" Blocked'
+                  : isDemo
+                    ? 'Simulated Gate (DEMO): Transition Preview Authorized'
+                    : 'Transition to "Done" Authorized'}
               </div>
               {!hasEvalError && (
                 <div
@@ -144,7 +157,9 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
                     fontStyle: 'italic',
                   }}
                 >
-                  Evaluated via shared workflowValidatorHandler policy; Jira workflow attachment requires site-admin.
+                  {isDemo
+                    ? 'Simulation only — DEMO data can never authorize or block a real Jira release. Use a LIVE suite for real enforcement.'
+                    : 'Evaluated via shared workflowValidatorHandler policy; Jira workflow attachment requires site-admin.'}
                 </div>
               )}
             </div>
@@ -160,6 +175,24 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
         </div>
 
         <div id={descId} style={{ padding: '0 24px 20px 24px', overflowY: 'auto' }}>
+          {isTeamManagedProject && (
+            <div
+              role="note"
+              aria-label="Team-managed project notice"
+              style={{
+                marginBottom: 14,
+                padding: '10px 12px',
+                fontSize: 12,
+                lineHeight: '18px',
+                color: 'var(--mt-text-primary)',
+                background: 'var(--mt-brand-subtle-bg, #deebff)',
+                border: '1px solid var(--mt-border, #dfe1e6)',
+                borderRadius: 6,
+              }}
+            >
+              {NEXT_GEN_VALIDATOR_NOTICE}
+            </div>
+          )}
           {hasEvalError ? (
             <div
               role="alert"
@@ -261,7 +294,9 @@ export const TransitionModal: React.FC<TransitionModalProps> = ({ isOpen, onClos
                   marginBottom: 6,
                 }}
               >
-                MedTrace IEC 62304 Safety Gate Lockout:
+                {isDemo
+                  ? 'SIMULATED GATE (DEMO MODE) — release decisions are disabled against modeled data:'
+                  : 'MedTrace IEC 62304 Safety Gate Lockout:'}
               </div>
               <div
                 style={{

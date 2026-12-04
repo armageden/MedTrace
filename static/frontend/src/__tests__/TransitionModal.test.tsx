@@ -192,4 +192,63 @@ describe('FE-04: TransitionModal global vs issue gate and fail-closed empty suit
     ).toBeInTheDocument();
     expect(screen.queryByText('Unlinked Issue Permitted:')).not.toBeInTheDocument();
   });
+
+  it('labels DEMO gate refusals as SIMULATED (DEMO), never as a live safety-gate lockout', () => {
+    const demoSummary = makeSummary({
+      datasetMode: 'DEMO',
+      releaseBlocked: true,
+      blockingReasons: ['Modeled demo gap'],
+      traceLinks: [makeLink('MED-42', 'SIGNATURE_DRIFT')],
+    });
+
+    render(
+      <TransitionModal
+        isOpen={true}
+        onClose={() => {}}
+        result={{
+          result: false,
+          evaluatedIssueKey: 'MED-42',
+          errorMessage:
+            'MedTrace Safety Gate: release-gate evaluation is disabled against DEMO data; switch the compliance suite to LIVE.',
+        }}
+        summary={demoSummary}
+      />
+    );
+
+    expect(screen.getByText('SIMULATED GATE (DEMO MODE)')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Simulated Gate \(DEMO\): Transition Preview Blocked/)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/SIMULATED GATE \(DEMO MODE\) — release decisions are disabled/)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/MedTrace IEC 62304 Safety Gate Lockout/)).not.toBeInTheDocument();
+  });
+
+  it('keeps LIVE gate refusals framed as a real safety-gate lockout', () => {
+    const liveSummary = makeSummary({
+      datasetMode: 'LIVE',
+      releaseBlocked: true,
+      blockingReasons: ['Live gap'],
+      traceLinks: [makeLink('MED-42', 'SIGNATURE_DRIFT')],
+    });
+
+    render(
+      <TransitionModal
+        isOpen={true}
+        onClose={() => {}}
+        result={{
+          result: false,
+          evaluatedIssueKey: 'MED-42',
+          errorMessage: 'Cryptographic Signature Drift: SRS modified after sign-off.',
+        }}
+        summary={liveSummary}
+      />
+    );
+
+    expect(screen.getByText(/COMPLIANCE RELEASE GATE — ISSUE MED-42/)).toBeInTheDocument();
+    expect(screen.getByText('Transition to "Done" Blocked')).toBeInTheDocument();
+    expect(screen.getByText('MedTrace IEC 62304 Safety Gate Lockout:')).toBeInTheDocument();
+    expect(screen.queryByText(/SIMULATED GATE/)).not.toBeInTheDocument();
+  });
 });

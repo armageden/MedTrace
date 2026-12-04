@@ -36,6 +36,7 @@ Do not claim hosted Atlassian MCP was externally verified unless the fourth row 
 3. A site or org admin must enable MedTrace's external MCP tools under **Atlassian Administration -> Apps -> Sites -> <site> -> Connected apps -> MedTrace**. Exposure is off by default.
 4. Use a test user who can read the relevant Jira project and Confluence page. For `create-reverification-task-action`, the same user needs Jira `CREATE_ISSUES` plus `EDIT_ISSUES` or project administration permission.
 5. Use an MCP client that supports remote OAuth 2.1 servers. The exact connection UI is client-specific; do not invent client output in documentation or Devpost.
+6. **Hosted `rovo:mcp` prerequisites (be honest with judges):** the hosted path requires a **Rovo-enabled site** plus trusted-client enablement — the org admin must enable the client under **Atlassian Administration -> Connectors -> Atlassian MCP server** (domains under **Your domains**, or the checked **Allow Atlassian supported domains** default) and grant toolset permissions (Read/Write/Search are allowed by default; Delete/Manage are not). Authorization uses the **RFC 9728 OAuth 2.1 flow with PKCE and dynamic client registration against `https://auth.atlassian.com`** (the `WWW-Authenticate` protected-resource metadata on the hosted server URL drives it) — **not** the legacy mcp.atlassian.com/v1 proxy. If the admin has no domain added and the signed-in account is not associated with a supported site, the consent screen's site picker comes back empty ("Your account isn't associated with a supported site") and the flow fails closed. Hosted `rovo:mcp` remains the primary MCP path; the local stdio bridge is a fallback, not a replacement.
 
 Hosted server URL:
 
@@ -142,3 +143,11 @@ Verified Confluence consent & scope-isolation diagnostics (2026-11-27 and 2026-1
 
 - Reinstalling only `farhantanvir277.atlassian.net: Confluence` (`f1c0319b-...` -> `fab972cf-45fa-4e00-9034-0f08e3a33c4d`), re-enabling `?product=confluence` MCP exposure, and revoking `medtrace-iec62304` under `https://id.atlassian.com/manage-profile/apps` still reproduced Confluence's `Allow access` -> consent/grant (`201`) -> blank outboundAuth/finish -> `USER_CONSENT_REQUIRED` (`400`) / `NEEDS_AUTHENTICATION_ERR` (`401 atlassian-token-service-key`) loop across both granular and classic Confluence scopes (matching Atlassian's dual-product Jira+Confluence `asUser()` defect in `https://community.developer.atlassian.com/t/104088`).
 - Controlled `development` experiments (`v9.0.0` granular Confluence scopes without `read:graph:*`, and `v10.0.0` classic Confluence scopes without `read:graph:*`) proved that declaring `read:graph:page:confluence` and `read:graph:user:atlassian` broke fresh user OAuth consent in **Jira** too (`v7.5.0` failed Jira `SMK` after `id.atlassian.com` revocation, whereas removing `read:graph:*` in `development` restored immediate Jira `SMK` loading with zero `NEEDS_AUTHENTICATION_ERR` entries). Accordingly, `read:graph:*` scopes were removed from `manifest.yml` while keeping granular Confluence scopes for REST v2 and **Create Live Proof Chain**.
+
+## Verified hosted-MCP read evidence (2026-12-01)
+
+After the partition and consent diagnostics above, an external OAuth 2.1 client was re-authenticated against `one-atlas-feur.atlassian.net` and invoked the hosted `rovo:mcp` read tools against initialized `LIVE` data:
+
+- `verify-iec-compliance-action` and `get-hazard-lineage-action` returned `initialized: true` with real verification/lineage payloads for `MEDTRACE-1` and `MEDTRACE-4`, instead of the earlier uninitialized Confluence-partition response.
+
+**Still pending — do not overclaim:** the `create-reverification-task-action` **write** has not yet been captured on camera through the hosted endpoint. Treat it as unverified for judging purposes until that recording exists. The action itself is covered by `tests/workflow-validator-and-mcp.test.cjs` and the in-Jira Ask Rovo path.

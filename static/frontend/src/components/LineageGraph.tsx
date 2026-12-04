@@ -28,6 +28,7 @@ interface LineageGraphProps {
   canCreateLiveProof?: boolean;
   isBusy?: boolean;
   isConfluence?: boolean;
+  isTeamManagedProject?: boolean;
 }
 
 const nodeTypes: NodeTypes = {
@@ -199,6 +200,7 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
   canCreateLiveProof,
   isBusy = false,
   isConfluence = false,
+  isTeamManagedProject = false,
 }) => {
   const [ambiguousRefs, setAmbiguousRefs] = useState<FlowLinkRef[] | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -444,6 +446,7 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
               canCreateLiveProof={canCreateLiveProof}
               isBusy={isBusy}
               isConfluence={isConfluence}
+              isTeamManagedProject={isTeamManagedProject}
             />
           </div>
         )}
